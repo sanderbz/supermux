@@ -63,6 +63,11 @@ pub const REGISTRY: &[Capability] = &[
     // by it on its own (iOS build 8 does, when this is absent) must stop when
     // it sees this, or every tap on a zoomed page is divided twice.
     Capability { name: "browser_input_glass_px", enabled: always },
+    // `POST /api/browser/tabs` (with `open`) and `POST /api/browser/tabs/{id}/open`
+    // accept `{"viewport":{"width","height","dpr","mobile"}}` and lay the page out
+    // at it — device metrics and the matching User-Agent — BEFORE its first load,
+    // so a phone gets the site's phone page instead of a zoomed-out desktop one.
+    Capability { name: "browser_open_viewport", enabled: always },
 ];
 
 /// The capability names this server offers right now, in registry order.
@@ -199,6 +204,7 @@ mod tests {
                 "chat_live",
                 "oauth_app_return",
                 "browser_input_glass_px",
+                "browser_open_viewport",
             ]
         );
         assert_eq!(d["limits"]["upload_json_max_bytes"], 20 * 1024 * 1024);
@@ -232,7 +238,7 @@ mod tests {
         ));
         let caps = enabled(&state);
         assert!(caps.contains(&"apns"), "{caps:?}");
-        assert_eq!(caps.last(), Some(&"browser_input_glass_px"), "registry order is kept");
+        assert_eq!(caps.last(), Some(&"browser_open_viewport"), "registry order is kept");
         let _ = std::fs::remove_dir_all(dir);
     }
 
