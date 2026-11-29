@@ -57,6 +57,11 @@ pub const REGISTRY: &[Capability] = &[
     // back in the native app) and `complete` answers `status:"pending"` while the
     // callback has not arrived, so the app can poll it.
     Capability { name: "oauth_app_return", enabled: always },
+    // `POST /api/browser/tabs` (with `open`) and `POST /api/browser/tabs/{id}/open`
+    // accept `{"viewport":{"width","height","dpr","mobile"}}` and lay the page out
+    // at it — device metrics and the matching User-Agent — BEFORE its first load,
+    // so a phone gets the site's phone page instead of a zoomed-out desktop one.
+    Capability { name: "browser_open_viewport", enabled: always },
 ];
 
 /// The capability names this server offers right now, in registry order.
@@ -186,7 +191,14 @@ mod tests {
         // No APNs key in the test config → no `apns`.
         assert_eq!(
             caps,
-            vec!["capabilities", "session_host_id", "create_session_connectors", "chat_live", "oauth_app_return"]
+            vec![
+                "capabilities",
+                "session_host_id",
+                "create_session_connectors",
+                "chat_live",
+                "oauth_app_return",
+                "browser_open_viewport",
+            ]
         );
         assert_eq!(d["limits"]["upload_json_max_bytes"], 20 * 1024 * 1024);
         assert_eq!(d["limits"]["ws_subscribers_per_session"], 32);
@@ -219,7 +231,7 @@ mod tests {
         ));
         let caps = enabled(&state);
         assert!(caps.contains(&"apns"), "{caps:?}");
-        assert_eq!(caps.last(), Some(&"oauth_app_return"), "registry order is kept");
+        assert_eq!(caps.last(), Some(&"browser_open_viewport"), "registry order is kept");
         let _ = std::fs::remove_dir_all(dir);
     }
 
