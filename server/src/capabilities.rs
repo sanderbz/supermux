@@ -57,6 +57,12 @@ pub const REGISTRY: &[Capability] = &[
     // back in the native app) and `complete` answers `status:"pending"` while the
     // callback has not arrived, so the app can poll it.
     Capability { name: "oauth_app_return", enabled: always },
+    // The browser takeover socket takes pointer/touch coordinates in frame-box
+    // ("glass") px — the `deviceWidth × deviceHeight` box of the frame, as drawn —
+    // and divides by the page's `pageScaleFactor` itself. A client that divides
+    // by it on its own (iOS build 8 does, when this is absent) must stop when
+    // it sees this, or every tap on a zoomed page is divided twice.
+    Capability { name: "browser_input_glass_px", enabled: always },
     // `POST /api/browser/tabs` (with `open`) and `POST /api/browser/tabs/{id}/open`
     // accept `{"viewport":{"width","height","dpr","mobile"}}` and lay the page out
     // at it — device metrics and the matching User-Agent — BEFORE its first load,
@@ -197,6 +203,7 @@ mod tests {
                 "create_session_connectors",
                 "chat_live",
                 "oauth_app_return",
+                "browser_input_glass_px",
                 "browser_open_viewport",
             ]
         );
