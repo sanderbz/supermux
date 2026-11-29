@@ -57,6 +57,12 @@ pub const REGISTRY: &[Capability] = &[
     // back in the native app) and `complete` answers `status:"pending"` while the
     // callback has not arrived, so the app can poll it.
     Capability { name: "oauth_app_return", enabled: always },
+    // The browser takeover socket takes pointer/touch coordinates in frame-box
+    // ("glass") px — the `deviceWidth × deviceHeight` box of the frame, as drawn —
+    // and divides by the page's `pageScaleFactor` itself. A client that divides
+    // by it on its own (iOS build 8 does, when this is absent) must stop when
+    // it sees this, or every tap on a zoomed page is divided twice.
+    Capability { name: "browser_input_glass_px", enabled: always },
 ];
 
 /// The capability names this server offers right now, in registry order.
@@ -186,7 +192,14 @@ mod tests {
         // No APNs key in the test config → no `apns`.
         assert_eq!(
             caps,
-            vec!["capabilities", "session_host_id", "create_session_connectors", "chat_live", "oauth_app_return"]
+            vec![
+                "capabilities",
+                "session_host_id",
+                "create_session_connectors",
+                "chat_live",
+                "oauth_app_return",
+                "browser_input_glass_px",
+            ]
         );
         assert_eq!(d["limits"]["upload_json_max_bytes"], 20 * 1024 * 1024);
         assert_eq!(d["limits"]["ws_subscribers_per_session"], 32);
@@ -219,7 +232,7 @@ mod tests {
         ));
         let caps = enabled(&state);
         assert!(caps.contains(&"apns"), "{caps:?}");
-        assert_eq!(caps.last(), Some(&"oauth_app_return"), "registry order is kept");
+        assert_eq!(caps.last(), Some(&"browser_input_glass_px"), "registry order is kept");
         let _ = std::fs::remove_dir_all(dir);
     }
 

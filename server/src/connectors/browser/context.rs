@@ -700,6 +700,33 @@ pub fn css_frame_metadata(mut metadata: Value, css: (u32, u32), scale: f64) -> V
     metadata
 }
 
+/// **The page's real zoom, off a `Page.getLayoutMetrics` answer.**
+///
+/// `cssVisualViewport.scale` is the pinch/initial-scale zoom the screencast
+/// reports as `pageScaleFactor`: 0.41 for a 980px desktop page squeezed into a
+/// 402px phone box, 2 for `initial-scale=2`. A still (`Page.captureScreenshot`)
+/// carries no metadata, so this is where its scale comes from. `None` for an
+/// answer without a usable (finite, positive) scale.
+pub fn layout_page_scale(metrics: &Value) -> Option<f64> {
+    let scale = metrics.get("cssVisualViewport")?.get("scale")?.as_f64()?;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+/// Read the page's zoom ([`layout_page_scale`]) over `client`, or `1.0` when the
+/// call fails — the value a still claimed before it knew better.
+async fn read_page_scale(client: &CdpClient, session: &str) -> f64 {
+    match client
+        .call_on(Some(session), "Page.getLayoutMetrics", json!({}))
+        .await
+    {
+        Ok(v) => layout_page_scale(&v).unwrap_or(1.0),
+        Err(e) => {
+            debug!(error = %e, "browser: getLayoutMetrics for a still");
+            1.0
+        }
+    }
+}
+
 /// **Is this `Page.frameNavigated` a MAIN-frame commit?**
 ///
 /// Pure, and split out so the address bar's "is this my url" rule is one
@@ -1896,6 +1923,8 @@ impl AgentContext {
                 return;
             }
             let turn = gate.lock().await;
+            // Read BEFORE the capture: it re-emulates the view for its length.
+            let scale = read_page_scale(&client, &session).await;
             let shot = client
                 .call_on(
                     Some(&session),
@@ -1913,7 +1942,7 @@ impl AgentContext {
                     let (w, h) = metrics.css();
                     let _ = tx.send(ScreencastFrame {
                         data: data.to_string(),
-                        metadata: super::takeover::seed_metadata(w, h),
+                        metadata: super::takeover::seed_metadata(w, h, scale),
                         ack: None,
                     });
                 }
@@ -1939,6 +1968,35 @@ impl AgentContext {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string())
+    }
+
+    /// **The `metadata` a still frame goes out with** — the box the page is
+    /// laid out at ([`viewport_css`](Self::viewport_css)) and its REAL zoom
+    /// from `Page.getLayoutMetrics`, so a client and the takeover's input
+    /// mapping see the same `pageScaleFactor` a screencast frame would carry. A
+    /// static page emits no screencast frames after attach, so without this a
+    /// zoomed-out desktop page would read as scale 1 for as long as it sits
+    /// still. Falls back to scale 1 only when the read fails.
+    ///
+    /// Taken under `shot_gate`, like input: one of our own screenshots
+    /// re-emulates the view for its length, and the zoom read inside that
+    /// window is the zoom of a view nobody sees.
+    pub async fn still_metadata(&self) -> Value {
+        let (w, h) = self.viewport_css();
+        let scale = {
+            let _turn = tokio::time::timeout(INPUT_WAITS_FOR_SHOT, self.shot_gate.lock())
+                .await
+                .ok();
+            // `render_read`: refused (not parked) while a dialog is open.
+            match self.render_read("Page.getLayoutMetrics", json!({})).await {
+                Ok(v) => layout_page_scale(&v).unwrap_or(1.0),
+                Err(e) => {
+                    debug!(error = %e, "browser: getLayoutMetrics for a still");
+                    1.0
+                }
+            }
+        };
+        super::takeover::seed_metadata(w, h, scale)
     }
 
     // ── the nav-state watcher (P1-5) ────────────────────────────────────────
@@ -2713,5 +2771,31 @@ mod tests {
             "size server-side (gotcha #4)"
         );
         assert_eq!(o.every_nth_frame, 1);
+    }
+
+    #[test]
+    fn a_still_reads_the_page_zoom_off_the_layout_metrics() {
+        // The shape Chrome for Testing 159 answers for a 980px page without a
+        // viewport meta in a 402×700 mobile box.
+        let zoomed_out = json!({
+            "cssVisualViewport": {
+                "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0,
+                "clientWidth": 980, "clientHeight": 1706.4676513671875,
+                "scale": 0.41020408272743225, "zoom": 1,
+            },
+            "cssLayoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": 980, "clientHeight": 1707 },
+        });
+        assert_eq!(layout_page_scale(&zoomed_out), Some(0.41020408272743225));
+        let pinched = json!({ "cssVisualViewport": { "offsetX": 150, "offsetY": 200, "scale": 2.000000238418579 } });
+        assert_eq!(layout_page_scale(&pinched), Some(2.000000238418579));
+        for bad in [
+            json!({}),
+            json!({ "cssVisualViewport": {} }),
+            json!({ "cssVisualViewport": { "scale": 0 } }),
+            json!({ "cssVisualViewport": { "scale": -1 } }),
+            json!({ "cssVisualViewport": { "scale": "2" } }),
+        ] {
+            assert_eq!(layout_page_scale(&bad), None, "{bad}");
+        }
     }
 }
