@@ -1,6 +1,6 @@
 // Real Chromium: an All websites pairing needs the red confirmation, then the
-// controlled tab may leave the paired website (with the All websites pill in
-// an isolated world), and landing on a blocked site ends control.
+// controlled tab may leave the paired website (nothing drawn on any page; the
+// toolbar popup and a red badge show it), and landing on a blocked site ends control.
 import {chromium} from '../../web/node_modules/playwright/index.mjs';
 import {createRequire} from 'node:module';
 import {mkdtemp,rm,cp,readFile,writeFile} from 'node:fs/promises';
@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:http';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
+import {openPopup,press,control,icon,cornerIsFree} from './helpers/control-popup.mjs';
 const {wsServer:WebSocketServer}=createRequire(import.meta.url)('../../web/node_modules/playwright-core/lib/utilsBundle.js');
 const stage=name=>console.log('all-sites fixture:',name);
 const profile=await mkdtemp(join(tmpdir(),'supermux-allsites-'));
@@ -40,7 +41,7 @@ try{
   stage('launch');context=await chromium.launchPersistentContext(profile,{channel:'chromium',headless:process.env.HEADED!=='1',args:[`--disable-extensions-except=${extension}`,`--load-extension=${extension}`,'--host-resolver-rules=MAP site.test 127.0.0.1, MAP other.test 127.0.0.1, MAP www.paypal.com 127.0.0.1',`--unsafely-treat-insecure-origin-as-secure=${site},${other},http://www.paypal.com:${port}`],viewport:{width:1280,height:860}});
   const worker=context.serviceWorkers()[0]||await context.waitForEvent('serviceworker');
   const page=await context.newPage();await page.goto(site);await page.locator('#page').waitFor();
-  await worker.evaluate(async({server_origin,url})=>{const [tab]=await chrome.tabs.query({url});await chrome.storage.local.set({connection:{origin:server_origin,epoch:'fixture-epoch',bindings:{},pending:{}}});await chrome.storage.session.set({annotationTabs:{[tab.id]:tab.url}});await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});},{server_origin,url:page.url()});
+  const tabId=await worker.evaluate(async({server_origin,url})=>{const [tab]=await chrome.tabs.query({url});await chrome.storage.local.set({connection:{origin:server_origin,epoch:'fixture-epoch',bindings:{},pending:{}}});await chrome.storage.session.set({annotationTabs:{[tab.id]:tab.url}});await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});return tab.id;},{server_origin,url:page.url()});
   const cdp=await context.newCDPSession(page);
   function hostNode(node,attribute){if(node.attributes?.includes(attribute))return node;for(const child of [...(node.children||[]),...(node.shadowRoots||[]),...(node.contentDocument?[node.contentDocument]:[])]){const found=hostNode(child,attribute);if(found)return found;}}
   async function ui(fn,attribute){const {root}=await cdp.send('DOM.getDocument',{depth:-1,pierce:true});const shadow=hostNode(root,attribute)?.shadowRoots?.[0];assert.ok(shadow,attribute);const {object}=await cdp.send('DOM.resolveNode',{nodeId:shadow.nodeId});try{return (await cdp.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:`function(){return (${fn.toString()})(this)}`,returnByValue:true})).result.value;}finally{await cdp.send('Runtime.releaseObject',{objectId:object.objectId}).catch(()=>{});}}
@@ -61,13 +62,29 @@ try{
   assert.equal(await settings.locator('#confirm').innerText(),'Connect and allow control on all websites');
   assert.equal(auth,null);await settings.locator('#confirm').click();
   await until(()=>assert.equal(ready?.connection_id,'fixture-connection'),'control after consent');
-  await until(async()=>assert.match(await ui(root=>root.querySelector('[data-scope="all"]')?.textContent||'','data-supermux-control'),/^All websites · until/),'pill on the paired website');
+  stage('red badge, nothing on the paired website');
+  await until(async()=>{const i=await icon(worker,tabId);assert.deepEqual([i.text,i.popup,i.color],['ON','control.html','198,40,40']);assert.match(i.title,/^Supermux: Release agent controls this tab \(All websites until /);},'red All websites badge');
+  await cornerIsFree(page);
+  const popup=await openPopup(context,worker,tabId);await page.bringToFront();
+  assert.match(await popup.locator('#scope').textContent(),/^All websites · until /);assert.equal(await control(popup),'Stop');
   stage('other website');
   const nav=await call([{action:'navigate',url:other+'/next'}]);assert.equal(nav.ok,true,JSON.stringify(nav.error));assert.equal(nav.origin,other);
   await until(()=>assert.ok(frames.some(f=>f.type==='navigated'&&f.origin===other)),'navigation report');
-  await until(async()=>assert.match(await ui(root=>root.querySelector('small')?.textContent||'','data-supermux-control'),/^All websites · until/),'isolated-world pill on the other website');
-  const evaluated=await call([{action:'evaluate',expression:'typeof __supermuxAllSitesPill+":"+typeof __supermuxControlStop'}]);
-  assert.equal(evaluated.results[0],'undefined:undefined','the page cannot reach the pill or its Stop binding');
+  await until(async()=>assert.deepEqual(await icon(worker,tabId).then(i=>[i.text,i.popup,i.color]),['ON','control.html','198,40,40']),'badge re-applied on the other website');
+  await cornerIsFree(page);
+  const evaluated=await call([{action:'evaluate',expression:'typeof __supermuxAllSitesPill+":"+typeof __supermuxControlStop+":"+!!document.querySelector("[data-supermux-control],[data-supermux-overlay]")'}]);
+  assert.equal(evaluated.results[0],'undefined:undefined:false','no extension UI or binding on the other website');
+  await popup.reload();await until(async()=>assert.match(await popup.locator('#state').textContent(),new RegExp('^Controlling this tab on other\\.test')),'popup names the current website');
+  stage('Stop from the popup on the other website');
+  const beforeStop=frames.length;await press(popup,page,'stop');
+  await until(()=>assert.ok(frames.slice(beforeStop).some(f=>f.type==='stop'&&f.reason==='Stopped by you')),'stop frame');
+  await until(async()=>assert.equal((await icon(worker,tabId)).text,''),'badge cleared after Stop');
+  const after=await worker.evaluate(async id=>chrome.debugger.sendCommand({tabId:id},'Runtime.evaluate',{expression:'1'}).then(()=>'attached',e=>e.message),tabId);assert.match(after,/not attached/);
+  stage('Allow again from the popup');
+  await page.goto(site);await page.locator('#page').waitFor();await popup.reload();
+  socket=null;await press(popup,page,'allow');await until(async()=>{assert.ok(socket);assert.equal(await control(popup),'Stop');},'control again after Stop');
+  await until(async()=>assert.equal((await icon(worker,tabId)).text,'ON'),'badge on again');
+  const back=await call([{action:'navigate',url:other+'/next'}]);assert.equal(back.ok,true,JSON.stringify(back.error));
   stage('blocked navigate refused');
   const refused=await call([{action:'navigate',url:`http://www.paypal.com:${port}/`}]);assert.equal(refused.ok,false);assert.equal(refused.error.code,'blocked_site');
   assert.equal(page.url(),other+'/next');
@@ -76,6 +93,8 @@ try{
   await until(()=>assert.ok(frames.slice(before).some(f=>f.type==='stop'&&f.code==='blocked_site')),'blocked_site stop');
   await page.locator('#bank').waitFor();
   assert.equal(frames.slice(before).some(f=>f.type==='navigated'),false);
-  assert.equal(await page.evaluate(()=>!!document.querySelector('[data-supermux-control]')),false,'no pill on the blocked site');
-  console.log(JSON.stringify({passed:'red confirmation before request, scope on consent, off-origin navigate with isolated pill, blocked navigate refused, blocked landing ends control'}));
+  assert.equal(await page.evaluate(()=>!!document.querySelector('[data-supermux-control],[data-supermux-overlay]')),false,'nothing of the extension on the blocked site');
+  await until(async()=>assert.equal((await icon(worker,tabId)).text,''),'badge cleared on the blocked site');
+  await popup.reload();await until(async()=>assert.match(await popup.locator('#message').textContent(),/agents may not use this website/),'popup explains the blocked site');
+  console.log(JSON.stringify({passed:'red confirmation before request, scope on consent, red badge and free corner on paired and other website, popup Stop and Allow again, blocked navigate refused, blocked landing ends control'}));
 }catch(e){console.log("frames:",JSON.stringify(frames.filter(f=>f.type!=="ping").map(f=>({...f,token:undefined,results:undefined}))));throw e;}finally{stage("cleanup");await context?.close();for(const client of wss?.clients||[])client.terminate();wss?.close();server?.closeAllConnections?.();await new Promise(r=>server?.close(r)||r());await rm(profile,{recursive:true,force:true});}

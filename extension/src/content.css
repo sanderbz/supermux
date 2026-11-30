@@ -30,6 +30,5 @@
 
 .bar .connection-control.unpaired{width:auto;padding:0 8px;display:flex;gap:7px}.bar .connection-control.unpaired .connection-action{display:block;font-size:11px}.bar .connection-control.unpaired .connection-action svg{display:none}
 
-.bar .connection-control.control-external{display:none}
 
 :host(.control-active){visibility:hidden!important}

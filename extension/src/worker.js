@@ -8,6 +8,9 @@ let connectionQueue=Promise.resolve();
 function trusted(fn){const next=connectionQueue.then(fn);connectionQueue=next.catch(()=>{});return next;}
 function mutateConnection(fn){return trusted(async()=>{const result=await fn(await config());if(result===null)await storage.remove('connection');else await storage.set({connection:result});await controls.connectionChanged();return result;});}
 const extensionPage = sender => sender.id===chrome.runtime.id && sender.url?.split('?')[0]===chrome.runtime.getURL('options.html');
+// The toolbar popup (control.html) is the only place to allow or stop control.
+const controlPage = sender => sender.id===chrome.runtime.id && sender.url?.split(/[?#]/)[0]===chrome.runtime.getURL('control.html');
+const regularPage = url => /^https?:\/\//.test(url||'');
 const scopeOf=b=>b?.scope==='all'?'all':'origin';
 const publicBinding=b=>b?{id:b.id,origin:b.origin,session:b.session,session_label:b.session_label,company_id:b.company_id,company_label:b.company_label,scope:scopeOf(b),expires_at:scopeOf(b)==='all'?b.expires_at??null:null}:null;
 const publicConnection=(c,site)=>c?{origin:c.origin,site,control_enabled:controls.supported,paired:!!c.bindings?.[site],session:c.bindings?.[site]?.session,session_label:c.bindings?.[site]?.session_label,company_id:c.bindings?.[site]?.company_id,company_label:c.bindings?.[site]?.company_label,scope:scopeOf(c.bindings?.[site]),expires_at:c.bindings?.[site]?.expires_at??null}:null;
@@ -39,8 +42,9 @@ async function allowControl(from,site){
   const state=await controls.handle('control.start',tab,{frameId:0,url:tab.url});
   await chrome.tabs.update(tab.id,{active:true}).catch(()=>{});
   return {state:state.state};
- }catch(e){return {state:'idle',message:`Connected, but control did not start: ${e.message||'Browser control failed.'} Use Allow control on the page to try again.`};}
+ }catch(e){return {state:'idle',message:`Connected, but control did not start: ${e.message||'Browser control failed.'} Click the Supermux icon and choose Allow control to try again.`};}
 }
+async function openSettings(tab){await chrome.tabs.create({url:chrome.runtime.getURL('options.html')+'?site='+encodeURIComponent(new URL(tab.url).origin)+'&from='+encodeURIComponent(await rememberPairingTab(tab))});}
 async function api(origin,path,token,body){
  const granted=await chrome.permissions.contains({origins:[permissionFor(origin)]});
  if(!granted) throw new Error('Server access is missing. Open connection settings to reconnect.');
@@ -110,14 +114,13 @@ async function performCapture(tab){
   if(!metadata?.viewport) throw new Error('Page capture is unavailable. Reopen the extension.');
   const current=(await chrome.tabs.query({active:true,windowId:tab.windowId}))[0];
   if(current?.id!==tab.id||current.url!==original.url) throw new Error('The active page changed. Capture cancelled.');
-  await controls.hideUi(tab.id,true);
   const dataUrl=await chrome.tabs.captureVisibleTab(tab.windowId,{format:'png'});
   const after=(await chrome.tabs.query({active:true,windowId:tab.windowId}))[0];
   if(after?.id!==tab.id||after.url!==original.url) throw new Error('The active page changed. Capture cancelled.');
   const valid=await chrome.tabs.sendMessage(tab.id,{type:'capture.validate',viewport:metadata.viewport,nonce:metadata.nonce});
   if(!valid)throw new Error('The viewport moved during capture. Please capture again.');
   return {dataUrl,...metadata};
- }finally{await controls.hideUi(tab.id,false);if(prepared) await chrome.tabs.sendMessage(tab.id,{type:'capture.restore'}).catch(()=>{});}
+ }finally{if(prepared) await chrome.tabs.sendMessage(tab.id,{type:'capture.restore'}).catch(()=>{});}
 }
 // A send retains its original destination, including when its response was
 // lost and this website is subsequently paired with another agent. This trusted
@@ -193,16 +196,31 @@ async function handle(message,sender){
   }
   return p.status==='paired'?{status:'awaiting-confirmation',id:pending.id,server_origin:c.origin,binding:publicBinding(p.binding),control_tab:!!await pairingTab(message.from,site)}:{status:p.status};
  }
- // Stop only removes this tab's grant, including during navigation/revocation.
- if(type==='control.stop'&&sender.tab?.id)return controls.handle(type,sender.tab,sender);
+ if(type?.startsWith('popup.')){
+  if(!controlPage(sender))throw new Error('This action is only available in the Supermux toolbar popup.');
+  if(!Number.isInteger(message.tabId))throw new Error('Open a website tab first.');
+  const tab=await chrome.tabs.get(message.tabId).catch(()=>null);
+  if(!tab)throw new Error('This tab is no longer open.');
+  // Stop only removes this tab's grant, including during navigation/revocation.
+  if(type==='popup.stop')return controls.handle('control.stop',tab,{frameId:0});
+  if(type==='popup.status'){
+   await controls.show(tab);
+   const state=await controls.status(tab.id);
+   return {...(state||{supported:false,state:'idle'}),tab_id:tab.id,regular:regularPage(tab.url)};
+  }
+  if(!regularPage(tab.url))throw new Error('Open a regular website to use Supermux.');
+  if(type==='popup.start')return controls.handle('control.start',tab,{frameId:0,url:tab.url});
+  if(type==='popup.annotate'){await activate(tab);return true;}
+  if(type==='popup.settings'){await openSettings(tab);return true;}
+  throw new Error('Unknown extension action.');
+ }
  const tab=await authorized(sender);
- if(type?.startsWith('control.'))return controls.handle(type,tab,sender);
  if(type==='draft.load'){await controls.show(tab);if(message.connection_only)return {connection:publicConnection(await config(),new URL(tab.url).origin)};const key=await draftKey(tab.url);const saved=await drafts(async()=>(await storage.get(key))[key]);return {draft:unpackDraft(saved),connection:publicConnection(await config(),new URL(tab.url).origin)};}
  if(type==='draft.save'){
   const key=await draftKey(tab.url);return drafts(()=>saveDraft(key,message.draft));
  }
  if(type==='draft.clear'){const key=await draftKey(tab.url);await drafts(()=>storage.remove(key));return true;}
- if(type==='settings.open'){await chrome.tabs.create({url:chrome.runtime.getURL('options.html')+'?site='+encodeURIComponent(new URL(tab.url).origin)+'&from='+encodeURIComponent(await rememberPairingTab(tab))});return true;}
+ if(type==='settings.open'){await openSettings(tab);return true;}
  if(type==='capture') return await capture(tab);
  if(type==='feedback.submit'){
   const payload=validateFeedback(message.payload);
@@ -230,6 +248,18 @@ async function activate(tab){
  const {annotationTabs={}}=await chrome.storage.session.get('annotationTabs');annotationTabs[tab.id]=tab.url;await chrome.storage.session.set({annotationTabs});
  try{await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});}catch{await chrome.action.setBadgeText({tabId:tab.id,text:'!'});await chrome.action.setTitle({tabId:tab.id,title:'Chrome prevents annotation on this page.'});}
 }
-chrome.action.onClicked.addListener(activate);
+// A paired website gets the control popup instead of this click. Chrome only
+// shows the extension a tab's URL once a click granted it, so the first click on
+// a paired tab opens that popup here; without openPopup it annotates as before.
+async function clicked(tab){
+ try{
+  if(controls.supported&&regularPage(tab?.url)&&(await config())?.bindings?.[new URL(tab.url).origin]){
+   await controls.show(tab);
+   if(chrome.action.openPopup){await chrome.action.openPopup({windowId:tab.windowId});return;}
+  }
+ }catch{}
+ await activate(tab);
+}
+chrome.action.onClicked.addListener(tab=>void clicked(tab));
 chrome.commands.onCommand.addListener(async command=>{if(command==='annotate')await activate((await chrome.tabs.query({active:true,currentWindow:true}))[0]);});
 chrome.tabs.onRemoved.addListener(async id=>{const {annotationTabs={}}=await chrome.storage.session.get('annotationTabs');delete annotationTabs[id];await chrome.storage.session.set({annotationTabs});});
