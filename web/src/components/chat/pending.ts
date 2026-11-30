@@ -175,15 +175,22 @@ export function normalizeSend(text: string): string {
   return text.replace(/\r\n?/g, '\n').trim()
 }
 
+const BROWSER_HINTS = [
+  '\n\nBrowser control: browser_connected_tabs tool, or supermux-browser list.',
+  '\n\nBrowser control: supermux-browser list.',
+]
+
 /** Does this confirmed entry text answer for that sent text? */
 function claims(sent: string, confirmed: string): boolean {
   if (sent === confirmed) return true
   // A live extension tab adds this one capability hint to the actual wire,
   // while the optimistic send and server receipt retain the user's text.
-  const browserHint = '\n\nBrowser control: supermux-browser list.'
-  if (confirmed.endsWith(browserHint) && confirmed.slice(0, -browserHint.length).trimEnd() === sent) return true
-  const hinted = sent + browserHint
-  if (hinted.length > PROMPT_CLAMP_CHARS && hinted.slice(0, PROMPT_CLAMP_CHARS).trimEnd() === confirmed) return true
+  // Older servers append the first wording; keep matching both.
+  for (const browserHint of BROWSER_HINTS) {
+    if (confirmed.endsWith(browserHint) && confirmed.slice(0, -browserHint.length).trimEnd() === sent) return true
+    const hinted = sent + browserHint
+    if (hinted.length > PROMPT_CLAMP_CHARS && hinted.slice(0, PROMPT_CLAMP_CHARS).trimEnd() === confirmed) return true
+  }
   // The wire's 8000-char truncation, inverted — and only in that direction, so
   // a short entry can never claim a long send by accident.
   return (

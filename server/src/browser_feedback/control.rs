@@ -254,13 +254,18 @@ pub async fn has_binding(state: &AppState, session: &str) -> bool {
     false
 }
 
+/// Appended to a prompt while a lent tab is live. It names the MCP tool first:
+/// sessions without a shell (no Bash) can only use the tool, and they get it
+/// when they launch with a current binding.
+pub const HINT: &str = "Browser control: browser_connected_tabs tool, or supermux-browser list.";
+
 pub async fn with_hint(state: &AppState, session: &str, text: &str) -> String {
     if text.trim_start().starts_with('/') {
         return text.to_string();
     }
     for peer in state.browser_control.for_session(session) {
         if current(state, &peer).await.unwrap_or(false) {
-            return format!("{text}\n\nBrowser control: supermux-browser list.");
+            return format!("{text}\n\n{HINT}");
         }
     }
     text.to_string()
