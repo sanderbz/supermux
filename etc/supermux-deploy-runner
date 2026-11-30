@@ -341,6 +341,10 @@ SRC="$REAL_SRC"
 PORT="$(sed -n 's/^[[:space:]]*bind[[:space:]]*=[[:space:]]*"127\.0\.0\.1:\([0-9]\+\)".*/\1/p' "$CONFIG" 2>/dev/null | head -1)"
 PORT="${PORT:-$DEFAULT_PORT}"
 
+# Seconds to wait for /api/health after a (re)start, for the new build and for
+# a rollback alike.
+VERIFY_SECS="${SUPERMUX_DEPLOY_VERIFY_SECS:-90}"
+
 health_ok() {
   curl -sf -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/api/health"
 }
@@ -544,8 +548,13 @@ rollback() {
   # is a guaranteed no-op exactly when it matters.
   systemctl reset-failed "$UNIT" 2>/dev/null || true
   systemctl restart "$UNIT" || true
-  sleep 2
-  if systemctl is-active --quiet "$UNIT" && health_ok; then
+  # Same patience as the verify below: a slow start is not a dead one.
+  local back=0
+  for _ in $(seq 1 "$VERIFY_SECS"); do
+    if systemctl is-active --quiet "$UNIT" && health_ok; then back=1; break; fi
+    sleep 1
+  done
+  if [ "$back" = "1" ]; then
     log "rolled back: service is active + healthy again on :$PORT"
   else
     log "CRITICAL: rollback restart did not recover the service — investigate:"
@@ -555,9 +564,10 @@ rollback() {
 
 step verifying "Verifying the new build came up healthy."
 
-# Give it a few seconds to bind + reconcile sessions, polling health.
+# Poll health while it binds + reconciles sessions. Under memory pressure a
+# healthy start took 25-35 s (Strato, 2026-11-30); 10 s rolled back a good build.
 ok=0
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+for _ in $(seq 1 "$VERIFY_SECS"); do
   if systemctl is-active --quiet "$UNIT" && health_ok; then ok=1; break; fi
   sleep 1
 done
