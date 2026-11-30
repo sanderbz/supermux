@@ -90,7 +90,7 @@ The shared browser is a Chromium on your server that the company's bots use. Wat
 The Point & tell extension sends feedback on any website to an agent. You click an element, draw around a detail or select an area, add a note, and the agent receives a screenshot, crops and the page's DOM context. You can also let the agent read, click and type in that tab until you press Stop. Download the extension and pair it from an agent's settings under Feedback Chrome Extension. Each website can be paired with a different agent. More in [setup and privacy](docs/BROWSER_FEEDBACK.md).
 
 <p align="center">
-  <img src="docs/screenshots/browser-feedback.png" width="700" alt="The Chrome extension on a demo website: two numbered notes on page elements, the extension's toolbar at the bottom and an Allow control prompt at the top">
+  <img src="docs/screenshots/browser-feedback.png" width="700" alt="The Chrome extension on a demo website: two numbered notes on page elements and the extension's toolbar at the bottom">
 </p>
 
 ## How it compares

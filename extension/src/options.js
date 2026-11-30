@@ -19,7 +19,7 @@ function connected(c){
  $('session').textContent=agentLabel(c);$('connected-company').textContent=c.company_label||'';
  $('connected-site').textContent=site?`Feedback from ${site} goes to this agent.`:'Open a website and click the Supermux extension icon to start.';
  $('change-agent').hidden=!site;$('endpoint').value=c.origin||$('endpoint').value;status('');
- if(c.control?.state==='active')$('connected-site').textContent=c.scope==='all'?`${agentLabel(c)} now controls the tab you started from and may use other websites until ${c.expires_at?until(c.expires_at):'the pairing expires'}. Press Stop on that page to end control.`:`${agentLabel(c)} now controls the tab you started from on ${site}. Press Stop on that page to end control.`;
+ if(c.control?.state==='active')$('connected-site').textContent=c.scope==='all'?`${agentLabel(c)} now controls the tab you started from and may use other websites until ${c.expires_at?until(c.expires_at):'the pairing expires'}. To end control, click the Supermux icon on that tab and choose Stop, or Cancel in Chrome’s debugging bar.`:`${agentLabel(c)} now controls the tab you started from on ${site}. To end control, click the Supermux icon on that tab and choose Stop, or Cancel in Chrome’s debugging bar.`;
  else if(c.control?.message)status(c.control.message);
 }
 function proposed(p){

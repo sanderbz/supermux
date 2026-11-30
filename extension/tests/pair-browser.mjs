@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:http';
 import assert from 'node:assert/strict';
+import {openPopup,press,control,icon,cornerIsFree} from './helpers/control-popup.mjs';
 const {wsServer:WebSocketServer}=createRequire(import.meta.url)('../../web/node_modules/playwright-core/lib/utilsBundle.js');
 const stage=name=>console.log('pair fixture:',name);
 const profile=await mkdtemp(join(tmpdir(),'supermux-pair-'));
@@ -28,7 +29,7 @@ try{
   stage('launch');context=await chromium.launchPersistentContext(profile,{channel:'chromium',headless:process.env.HEADED!=='1',args:[`--disable-extensions-except=${extension}`,`--load-extension=${extension}`],viewport:{width:1280,height:860}});
   const worker=context.serviceWorkers()[0]||await context.waitForEvent('serviceworker');
   const page=await context.newPage();await page.goto(site);await page.locator('#page').waitFor();
-  stage('open annotation');await worker.evaluate(async({site,url})=>{const [tab]=await chrome.tabs.query({url});await chrome.storage.local.set({connection:{origin:site,epoch:'fixture-epoch',bindings:{},pending:{}}});await chrome.storage.session.set({annotationTabs:{[tab.id]:tab.url}});await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});},{site,url:page.url()});
+  stage('open annotation');const tabId=await worker.evaluate(async({site,url})=>{const [tab]=await chrome.tabs.query({url});await chrome.storage.local.set({connection:{origin:site,epoch:'fixture-epoch',bindings:{},pending:{}}});await chrome.storage.session.set({annotationTabs:{[tab.id]:tab.url}});await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});return tab.id;},{site,url:page.url()});
   const cdp=await context.newCDPSession(page);
   function hostNode(node,attribute){if(node.attributes?.includes(attribute))return node;for(const child of [...(node.children||[]),...(node.shadowRoots||[])]){const found=hostNode(child,attribute);if(found)return found;}}
   async function ui(fn,attribute){const {root}=await cdp.send('DOM.getDocument',{depth:-1,pierce:true});const shadow=hostNode(root,attribute)?.shadowRoots?.[0];assert.ok(shadow,attribute);const {object}=await cdp.send('DOM.resolveNode',{nodeId:shadow.nodeId});try{const value=await cdp.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:`function(){return (${fn.toString()})(this)}`,returnByValue:true});return value.result.value;}finally{await cdp.send('Runtime.releaseObject',{objectId:object.objectId});}}
@@ -48,10 +49,21 @@ try{
   assert.equal(auth.origin,site);assert.equal(auth.binding_id,'binding-1');assert.equal(auth.token,'synthetic-control-token');assert.equal(new URL(auth.url).origin,site);
   await settings.locator('#connected:not([hidden])').waitFor();
   assert.match(await settings.locator('#connected-site').innerText(),/now controls the tab you started from/);
-  stage('stop pill on the original tab');
-  await until(async()=>assert.equal(await ui(root=>root.querySelector('.stop')?.textContent,'data-supermux-control'),'Stop'),'Stop pill');
-  const stopPoint=await ui(root=>{const r=root.querySelector('.stop').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};},'data-supermux-control');
-  await page.mouse.click(stopPoint.x,stopPoint.y);
-  await until(async()=>assert.equal(await ui(root=>root.querySelector('.allow')?.textContent,'data-supermux-control'),'Allow control'),'pill offers one-click Allow control again');
-  console.log(JSON.stringify({passed:'code, one consent click, control on originating tab, Stop, pill reconnect available'}));
+  stage('nothing on the page, badge on the toolbar icon');
+  await until(async()=>assert.deepEqual(await icon(worker,tabId),{text:'ON',popup:'control.html',color:'31,95,58',title:'Supermux: Release agent controls this tab (this website)'}),'toolbar badge');
+  await cornerIsFree(page);
+  stage('popup shows the agent and stops');
+  const popup=await openPopup(context,worker,tabId);
+  assert.equal(await popup.locator('#agent').textContent(),'Release agent');assert.equal(await popup.locator('#company').textContent(),'Example company');
+  assert.equal(await popup.locator('#scope').textContent(),'This website');assert.match(await popup.locator('#state').textContent(),/^Controlling this tab/);
+  assert.equal(await control(popup),'Stop');
+  await press(popup,page,'stop');
+  await until(async()=>assert.equal(await control(popup),'Allow control'),'popup offers one-click Allow control again');
+  await until(async()=>assert.equal((await icon(worker,tabId)).text,''),'badge cleared');
+  stage('allow again from the popup');const firstLease=auth.lease_id;await press(popup,page,'allow');
+  await until(async()=>{assert.notEqual(auth.lease_id,firstLease);assert.equal(await control(popup),'Stop');},'control again after Stop');
+  await press(popup,page,'stop');await until(async()=>assert.equal(await control(popup),'Allow control'),'stopped again');
+  stage('change agent opens armed settings');const reopened=context.waitForEvent('page');await popup.bringToFront();await popup.locator('#settings').click();
+  const again=await reopened;assert.equal(new URL(again.url()).searchParams.get('site'),site);assert.ok(new URL(again.url()).searchParams.get('from'));
+  console.log(JSON.stringify({passed:'code, one consent click, control on originating tab, no page UI, badge, popup Stop and Allow again, armed settings from popup'}));
 }finally{stage('cleanup');await context?.close();for(const client of wss?.clients||[])client.terminate();wss?.close();server?.closeAllConnections?.();await new Promise(r=>server?.close(r)||r());await rm(profile,{recursive:true,force:true});}

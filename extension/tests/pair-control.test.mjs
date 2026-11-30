@@ -9,7 +9,8 @@ const server='https://server.example',site='https://one.example',other='https://
 let generation=0;
 async function fixture(){
  const local={},session={},tabs=new Map([[1,{id:1,url:site+'/page',title:'One'}],[2,{id:2,url:other+'/page',title:'Two'}]]);
- const attached=[],created=[],injected=[],activated=[],sockets=[],auths=[];let handler,seq=0;
+ const detached=[],attached=[],created=[],injected=[],activated=[],sockets=[],auths=[],popups=[],icon=new Map();let handler,seq=0;
+ const setIcon=key=>async value=>{icon.set(value.tabId,{...icon.get(value.tabId),[key]:value[key]});};
  const store=map=>({setAccessLevel:async()=>{},get:async key=>key===null?map:{[key]:map[key]},set:async value=>Object.assign(map,value),remove:async key=>{for(const k of [key].flat())delete map[k];}});
  class Socket{
   readyState=0;
@@ -30,9 +31,9 @@ async function fixture(){
    async update(id,value){activated.push({id,...value});return tabs.get(id);},
    async query(){return [];},
    async sendMessage(_id,message){return message.type==='control.prepare'?{ok:true}:undefined;}},
-  debugger:{onEvent:event(),onDetach:event(),async attach(target){attached.push(target.tabId);},async detach(){},
+  debugger:{onEvent:event(),onDetach:event(),async attach(target){attached.push(target.tabId);},async detach(target){detached.push(target.tabId);},
    async sendCommand(_target,method){return method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:site+'/page',loaderId:'doc'}}}:{};}},
-  action:{onClicked:event(),setBadgeText:async()=>{},setTitle:async()=>{}},commands:{onCommand:event()},
+  action:{onClicked:event(),setBadgeText:setIcon('text'),setTitle:setIcon('title'),setPopup:setIcon('popup'),setBadgeBackgroundColor:setIcon('color'),async openPopup(value){popups.push(value);}},commands:{onCommand:event()},
  };
  globalThis.fetch=async(url,init)=>{
   if(url.endsWith('/pairings')){const origin=JSON.parse(init.body).origin,id='pair-'+(++seq);return {ok:true,json:async()=>({ok:true,data:{id,code:'1234',poll_token:'private-poll-'+seq,origin}})};}
@@ -50,7 +51,7 @@ async function fixture(){
  const from=new URL(created.at(-1)).searchParams.get('from');
  assert.match(from,/^[0-9a-f-]{36}$/);
  const begin=async(origin=site)=>{assert.equal((await rpc('pair.start',{site:origin,from})).ok,true);const polled=await rpc('pair.poll',{site:origin,from});assert.equal(polled.data.status,'awaiting-confirmation');return polled.data;};
- return {local,session,tabs,attached,created,injected,activated,sockets,auths,rpc,from,begin,options};
+ return {local,session,tabs,attached,detached,created,injected,activated,sockets,auths,popups,icon,rpc,from,begin,options};
 }
 
 test('one click confirms the shown agent and origin and starts control on the originating tab',async()=>{
@@ -68,15 +69,56 @@ test('one click confirms the shown agent and origin and starts control on the or
  assert.deepEqual(confirmed.data.control,{state:'active'});
  assert.deepEqual(f.attached,[1],'debugger attached to the originating tab only');
  assert.equal(f.auths.length,1);assert.equal(f.auths[0].origin,site);assert.equal(f.auths[0].binding_id,'binding-1');assert.equal(f.auths[0].token,'private-binding-1');
- assert.ok(f.injected.some(i=>i.tabId===1&&i.files.includes('control-ui.js')),'the Stop pill is shown on that tab');
+ assert.deepEqual(f.injected,[],'nothing is drawn on the page');
+ assert.equal(f.icon.get(1).popup,'control.html','the toolbar popup offers Stop on that tab');
+ assert.equal(f.icon.get(1).text,'ON');assert.equal(f.icon.get(1).color,'#1f5f3a');assert.match(f.icon.get(1).title,/Agent 1 controls this tab \(this website\)/);
  assert.deepEqual(f.activated,[{id:1,active:true}]);
  assert.equal(JSON.stringify(confirmed).includes('private-'),false);
  // The arming nonce is single-use: it cannot start control a second time.
  assert.equal((await f.rpc('connection.get',{site,from:f.from})).data.control_tab,false);
- // The pill stays the one-click path for later reconnects.
- const status=await f.rpc('control.status',{},{id:'pair-control',tab:{...f.tabs.get(1)},frameId:0,url:site+'/page'});
- assert.equal(status.data.state,'active');
- await f.rpc('control.stop',{},{id:'pair-control',tab:{...f.tabs.get(1)},frameId:0,url:site+'/page'});
+ // The toolbar popup is the one-click path for later reconnects; the page has none.
+ const popup={id:'pair-control',url:'chrome-extension://pair-control/control.html?tab=1'};
+ const status=await f.rpc('popup.status',{tabId:1},popup);
+ assert.equal(status.data.state,'active');assert.equal(status.data.session_label,'Agent 1');assert.equal(status.data.scope,'origin');assert.equal(status.data.regular,true);
+ assert.equal(JSON.stringify(status).includes('private-'),false);
+ const fromPage=await f.rpc('control.stop',{},{id:'pair-control',tab:{...f.tabs.get(1)},frameId:0,url:site+'/page'});
+ assert.equal(fromPage.ok,false,'a page can no longer start or stop control');
+ for(const sender of [f.options(),{id:'other-extension',url:'chrome-extension://pair-control/control.html'},{id:'pair-control',url:'chrome-extension://pair-control/control.js'}]){
+  const refused=await f.rpc('popup.stop',{tabId:1},sender);assert.equal(refused.ok,false);assert.match(refused.error,/toolbar popup/);
+ }
+ assert.equal((await f.rpc('popup.status',{tabId:1},popup)).data.state,'active');
+ const stopped=await f.rpc('popup.stop',{tabId:1},popup);
+ assert.equal(stopped.ok,true);assert.equal(stopped.data.state,'idle');assert.deepEqual(f.detached,[1]);
+ assert.equal(f.icon.get(1).text,'','badge cleared');assert.equal(f.icon.get(1).popup,'control.html','a paired tab keeps its popup');
+ const again=await f.rpc('popup.start',{tabId:1},popup);
+ assert.equal(again.ok,true,again.error);assert.equal(again.data.state,'active');assert.deepEqual(f.attached,[1,1]);assert.equal(f.icon.get(1).text,'ON');
+ assert.equal((await f.rpc('popup.stop',{tabId:1},popup)).data.state,'idle');
+ // An unpaired tab cannot be controlled from the popup either.
+ const unpaired=await f.rpc('popup.start',{tabId:2},popup);assert.equal(unpaired.ok,false);assert.match(unpaired.error,/Connect this website/);
+ assert.equal((await f.rpc('popup.status',{tabId:2},popup)).data.paired,false);
+ assert.equal((await f.rpc('popup.start',{tabId:42},popup)).ok,false);
+ assert.deepEqual(f.attached,[1,1]);
+ // "Annotate this page" runs what a plain icon click does.
+ assert.equal((await f.rpc('popup.annotate',{tabId:1},popup)).ok,true);
+ assert.deepEqual(f.injected,[{tabId:1,files:['content.js']}]);assert.equal(f.session.annotationTabs[1],site+'/page');
+ // "Change agent / settings" opens settings armed for this tab.
+ assert.equal((await f.rpc('popup.settings',{tabId:1},popup)).ok,true);
+ const settings=new URL(f.created.at(-1));assert.equal(settings.searchParams.get('site'),site);assert.match(settings.searchParams.get('from'),/^[0-9a-f-]{36}$/);
+ assert.equal(f.session.pairingTabs[settings.searchParams.get('from')].tabId,1);
+});
+
+test('a toolbar click on a paired tab opens the control popup; elsewhere it annotates',async()=>{
+ const f=await fixture();const proposal=await f.begin();
+ assert.equal((await f.rpc('pair.confirm',{site,from:f.from,id:proposal.id,binding_id:proposal.binding.id,server_origin:server})).ok,true);
+ f.injected.length=0;
+ const click=tab=>globalThis.chrome.action.onClicked.listeners[0]({...tab,windowId:5});
+ await click(f.tabs.get(1));await new Promise(r=>setTimeout(r,10));
+ assert.deepEqual(f.popups,[{windowId:5}]);assert.equal(f.icon.get(1).popup,'control.html');assert.deepEqual(f.injected,[]);
+ await click(f.tabs.get(2));await new Promise(r=>setTimeout(r,10));
+ assert.deepEqual(f.popups,[{windowId:5}]);assert.deepEqual(f.injected,[{tabId:2,files:['content.js']}]);assert.equal(f.icon.get(2)?.popup,undefined);
+ // Without openPopup (older Chrome) the first click still annotates.
+ delete globalThis.chrome.action.openPopup;await click(f.tabs.get(1));await new Promise(r=>setTimeout(r,10));
+ assert.deepEqual(f.injected.at(-1),{tabId:1,files:['content.js']});
 });
 
 test('a tab that navigated away is not armed; the binding is still confirmed',async()=>{

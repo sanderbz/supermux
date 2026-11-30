@@ -8,7 +8,8 @@ const until=async check=>{for(let i=0;i<200;i++){if(check())return;await new Pro
 function fixture(options={}) {
   const site='https://example.test',tab={id:7,url:site+'/page',title:'Fixture'};
   let config={origin:'https://server.test',epoch:'one',bindings:{[site]:{id:'binding-a',token:'private-a',session:'agent-a',company_label:'Company A'}}};
-  const records=[],sockets=[],commands=[],detaches=[],saved={},messages=[];
+  const records=[],sockets=[],commands=[],detaches=[],saved={},messages=[],icon=new Map(),injected=[];
+  const setIcon=key=>async value=>{icon.set(value.tabId,{...icon.get(value.tabId),[key]:value[key]});};
   let command=async method=>method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:tab.url,loaderId:'doc1'}}}:method==='Runtime.evaluate'?{result:{value:'fixture result'}}:{};
   class Socket {
     readyState=0;
@@ -21,12 +22,13 @@ function fixture(options={}) {
     storage:{session:{async get(key){return {[key]:saved[key]};},async set(value){Object.assign(saved,value);}}},
     permissions:{async contains(){return true;},onRemoved:event()},
     tabs:{async get(){return {...tab};},async sendMessage(_id,message){messages.push(message);return message.type==='control.prepare'?{ok:true}:undefined;},onRemoved:event(),onUpdated:event()},
-    scripting:{async executeScript(){}},
+    scripting:{async executeScript(value){injected.push(value);}},
+    action:{setPopup:setIcon('popup'),setBadgeText:setIcon('text'),setBadgeBackgroundColor:setIcon('color'),setBadgeTextColor:async()=>{},setTitle:setIcon('title')},
     debugger:{onEvent:event(),onDetach:event(),async attach(){},async detach(target){detaches.push(target);},async sendCommand(target,method,params){commands.push({target,method,params});return command(method,params);}},
   };
   const service=createControlService({chrome,getConfig:async()=>config,WebSocketClass:Socket,...options});
   const sender={frameId:0,url:tab.url};
-  return {service,chrome,tab,records,sockets,commands,detaches,saved,messages,
+  return {service,chrome,tab,records,sockets,commands,detaches,saved,messages,icon,injected,
     setConfig(value){config=value;},getConfig(){return config;},setCommand(fn){command=fn;},
     start:()=>service.handle('control.start',{...tab},sender),stop:()=>service.handle('control.stop',{...tab},sender),
     async batch(steps,id='request',timeout_ms=1000){sockets.at(-1).receive({type:'command',id,steps,timeout_ms});await until(()=>records.some(r=>r.type==='result'&&r.id===id));return records.find(r=>r.type==='result'&&r.id===id);},
@@ -89,9 +91,10 @@ test('a batch stuck past its timeout grace detaches, and a fresh activation is u
 });
 
 test('worker restart detaches persisted grants without silently reconnecting',async()=>{
-  const detached=[];const chrome={storage:{session:{async get(){return {controlSessions:[{tabId:9}]};},async set(){} }},debugger:{async detach(target){detached.push(target);},onEvent:event(),onDetach:event()},tabs:{async get(){return {id:9,url:'https://example.test/'};},onRemoved:event(),onUpdated:event()},permissions:{onRemoved:event()}};
+  const detached=[],badges=[];const chrome={storage:{session:{async get(){return {controlSessions:[{tabId:9}]};},async set(){} }},debugger:{async detach(target){detached.push(target);},onEvent:event(),onDetach:event()},tabs:{async get(){return {id:9,url:'https://example.test/'};},onRemoved:event(),onUpdated:event()},permissions:{onRemoved:event()},action:{async setPopup(){},async setTitle(){},async setBadgeText(value){badges.push(value);}}};
   const service=createControlService({chrome,getConfig:async()=>null,WebSocketClass:class{constructor(){assert.fail('No automatic socket');}}});
   assert.equal((await service.status(9)).state,'idle');assert.deepEqual(detached,[{tabId:9}]);
+  await until(()=>badges.length>0);assert.deepEqual(badges,[{tabId:9,text:''}],'a stale ON badge from before the restart is cleared');
 });
 
 test('unknown frame selectors and oversized UTF-8 text are rejected without browser mutation',async()=>{
@@ -170,7 +173,7 @@ test('a cancelled batch ends only that batch and control stays connected',async(
   }finally{await f.stop();}
 });
 
-test('server lease expiry ends control and the pill shows why and until when',async()=>{
+test('server lease expiry ends control and the popup shows why and until when',async()=>{
   const f=fixture();try{
     const expires=Date.now()+3600000;await f.start();
     assert.equal((await f.service.status(7)).lease_expires_at,null);
@@ -269,14 +272,52 @@ test('All websites: navigate to a blocked domain or subdomain is refused before 
   }finally{await f.stop();}
 });
 
-test('All websites: the page pill lives in an isolated world and its Stop ends control',async()=>{
+test('All websites: nothing is drawn on any page; the toolbar badge is red and Chrome Cancel ends control',async()=>{
   const f=allSites();try{
-    await f.start();await until(()=>f.commands.some(c=>c.method==='Runtime.evaluate'&&String(c.params.expression).includes('All websites')));
-    const binding=f.commands.find(c=>c.method==='Runtime.addBinding');assert.equal(binding.params.executionContextName,'supermux-control');
-    assert.equal(f.commands.find(c=>c.method==='Page.addScriptToEvaluateOnNewDocument').params.worldName,'supermux-control');
-    f.chrome.debugger.onEvent.emit({tabId:7},'Runtime.bindingCalled',{name:binding.params.name,payload:'stop'});
-    await until(()=>f.detaches.length===1);await until(()=>f.saved.controlSessions.length===0);assert.equal((await f.service.status(7)).state,'idle');
+    await f.start();f.navigate('https://other.test/next');await new Promise(r=>setTimeout(r,10));
+    assert.deepEqual(f.injected,[],'no script injected into the page');
+    assert.equal(f.commands.some(c=>['Runtime.addBinding','Page.addScriptToEvaluateOnNewDocument','Page.createIsolatedWorld'].includes(c.method)),false,'no isolated-world page UI');
+    assert.equal(f.commands.some(c=>c.method==='Runtime.evaluate'),false,'no page script beyond agent actions');
+    await until(()=>f.icon.get(7)?.text==='ON');
+    assert.deepEqual({popup:f.icon.get(7).popup,color:f.icon.get(7).color},{popup:'control.html',color:'#c62828'});
+    assert.match(f.icon.get(7).title,/^Supermux: agent-a controls this tab \(All websites until /);
+    assert.equal((await f.service.status(7)).current_site,'https://other.test');
+    // Chrome's own "is being debugged" Cancel detaches the debugger.
+    f.chrome.debugger.onDetach.emit({tabId:7});
+    await until(()=>f.saved.controlSessions.length===0);await until(()=>f.icon.get(7).text==='');
+    const state=await f.service.status(7);assert.equal(state.state,'idle');assert.match(state.error,/Chrome stopped browser control/);
+    assert.equal(f.records.find(r=>r.type==='stop')?.reason,'Chrome stopped browser control');
   }finally{await f.stop();}
+});
+
+test('All websites: a renderer navigation to a blocked site in the main frame ends control before it commits',async()=>{
+  const f=allSites();try{
+    await f.start();assert.ok(f.commands.some(c=>c.method==='Page.getFrameTree'),'main frame id is known from the start');
+    f.chrome.debugger.onEvent.emit({tabId:7},'Page.frameRequestedNavigation',{frameId:'child',url:'https://paypal.com/'});
+    await new Promise(r=>setTimeout(r,10));assert.equal(f.detaches.length,0,'a subframe navigation is not the tab leaving');
+    f.chrome.debugger.onEvent.emit({tabId:7},'Page.frameRequestedNavigation',{frameId:'main',url:'https://www.paypal.com/signin'});
+    await until(()=>f.detaches.length===1);assert.equal(f.records.find(r=>r.type==='stop')?.code,'blocked_site');
+  }finally{await f.stop();}
+});
+
+test('single website: the badge is dark green while on and cleared after Stop; no page UI',async()=>{
+  const f=fixture();try{
+    await f.start();
+    assert.deepEqual({...f.icon.get(7),title:undefined},{popup:'control.html',text:'ON',color:'#1f5f3a',title:undefined});
+    assert.match(f.icon.get(7).title,/controls this tab \(this website\)/);
+    await f.stop();assert.equal(f.icon.get(7).text,'');assert.equal(f.icon.get(7).popup,'control.html');
+    assert.deepEqual(f.injected,[]);
+    // A tab whose binding was removed loses the popup again.
+    f.setConfig({...f.getConfig(),bindings:{}});await f.service.connectionChanged();
+    assert.equal(f.icon.get(7).popup,'');assert.equal(f.icon.get(7).title,'Annotate this page with Supermux');
+  }finally{await f.stop();}
+});
+
+test('control starts on a page without an annotation overlay; a failed draft save still refuses',async()=>{
+  const f=fixture();f.chrome.tabs.sendMessage=async(_id,message)=>{if(message.type==='control.prepare')throw new Error('Could not establish connection. Receiving end does not exist.');};
+  try{assert.equal((await f.start()).state,'active');}finally{await f.stop();}
+  const g=fixture();let attached=false;g.chrome.debugger.attach=async()=>{attached=true;};g.chrome.tabs.sendMessage=async(_id,message)=>{if(message.type==='control.prepare')throw new Error('The message port closed before a response was received.');};
+  try{await assert.rejects(g.start(),e=>e.code==='draft_not_saved');assert.equal(attached,false);}finally{await g.stop();}
 });
 
 test('All websites: an expired binding or a server without scope support never controls',async()=>{

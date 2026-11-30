@@ -26,7 +26,7 @@ const nodeDescription = `function(){
 
 // `navigable(url)` returns null when the binding may go there, or the refusal
 // code ('origin_changed' / 'blocked_site'). Without it: exact `origin` only.
-export function createCdpController({send, origin, navigable=url=>new URL(url).origin===origin?null:'origin_changed', check, onMainNavigation, hideUi}) {
+export function createCdpController({send, origin, navigable=url=>new URL(url).origin===origin?null:'origin_changed', check, onMainNavigation}) {
   const refuse=(why,message)=>error(why,why==='blocked_site'?'Agents may not open this website (accounts, payments, banks, government, password managers or Supermux itself).':message);
   let generation = 0, mainFrame = null, refs = new Map(), serial = 0;
   const childSessions = new Map(), contexts = new Map(), initialization = new Set();
@@ -323,21 +323,18 @@ export function createCdpController({send, origin, navigable=url=>new URL(url).o
       await send('Page.handleJavaScriptDialog',{accept:step.accept,...(step.prompt_text!==undefined?{promptText:boundedText(step.prompt_text,16384,'prompt text')}: {})});return {handled:true};
     }
     if(step.action==='screenshot'){
-      await hideUi(true);
-      try{
-        const viewport=await evaluate('({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})');
-        const metrics=await send('Page.getLayoutMetrics'),visual=metrics.cssVisualViewport||metrics.visualViewport;
-        let scale=Math.min(1,1800/(viewport.width*viewport.dpr),1200/(viewport.height*viewport.dpr));
-        for(let attempt=0;attempt<5;attempt++){
-          const result=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false,clip:{x:visual.pageX,y:visual.pageY,width:viewport.width,height:viewport.height,scale}});
-          if(result.data.length*0.75<=4*1024*1024){
-            const binary=atob(result.data),view=new DataView(Uint8Array.from(binary.slice(0,24),c=>c.charCodeAt(0)).buffer);
-            return {mime:'image/png',data_base64:result.data,width:view.getUint32(16),height:view.getUint32(20)};
-          }
-          scale*=0.7;
+      const viewport=await evaluate('({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})');
+      const metrics=await send('Page.getLayoutMetrics'),visual=metrics.cssVisualViewport||metrics.visualViewport;
+      let scale=Math.min(1,1800/(viewport.width*viewport.dpr),1200/(viewport.height*viewport.dpr));
+      for(let attempt=0;attempt<5;attempt++){
+        const result=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false,clip:{x:visual.pageX,y:visual.pageY,width:viewport.width,height:viewport.height,scale}});
+        if(result.data.length*0.75<=4*1024*1024){
+          const binary=atob(result.data),view=new DataView(Uint8Array.from(binary.slice(0,24),c=>c.charCodeAt(0)).buffer);
+          return {mime:'image/png',data_base64:result.data,width:view.getUint32(16),height:view.getUint32(20)};
         }
-        throw error('result_too_large','Screenshot could not fit the 4 MiB image budget.');
-      }finally{await hideUi(false);}
+        scale*=0.7;
+      }
+      throw error('result_too_large','Screenshot could not fit the 4 MiB image budget.');
     }
   }
   return {initialize,event,execute};
