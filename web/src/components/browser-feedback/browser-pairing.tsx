@@ -184,7 +184,7 @@ export function BrowserFeedbackCard({ session, label, remote = false }: { sessio
         <div className="grid size-10 shrink-0 place-items-center rounded-xl border border-border bg-fill-soft text-ink-2"><MonitorUp aria-hidden className="size-[18px]" /></div>
         <div className="min-w-0 flex-1"><h3 className="text-[14px] font-medium leading-5 tracking-tight text-foreground">Feedback Chrome Extension</h3><p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">Send feedback or let {label || 'this agent'} use your Chrome tab.</p></div>
       </div>
-      <a href={apiUrl(BROWSER_EXTENSION_DOWNLOAD)} download="supermux-browser-extension.zip" data-testid="browser-extension-download" className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-primary/20 bg-primary/8 px-3 text-[12px] font-medium text-primary transition-colors hover:bg-primary/12 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <a href={apiUrl(BROWSER_EXTENSION_DOWNLOAD)} download data-testid="browser-extension-download" className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-primary/20 bg-primary/8 px-3 text-[12px] font-medium text-primary transition-colors hover:bg-primary/12 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         <Download aria-hidden className="size-4" />Download Chrome extension<span className="ml-1 text-[9px] font-normal tracking-wider opacity-65">ZIP · DESKTOP</span>
       </a>
       <p className="text-[11px] leading-relaxed text-muted-foreground">Install once. Reuse the same extension across agents and companies you can access.</p>
