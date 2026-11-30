@@ -15,7 +15,7 @@ async function fixture(){
  class Socket{
   readyState=0;
   constructor(url){this.url=url;sockets.push(this);queueMicrotask(()=>{this.readyState=1;this.onopen?.();});}
-  send(payload){const frame=JSON.parse(payload);if(frame.type==='auth'){auths.push(frame);queueMicrotask(()=>this.onmessage?.({data:JSON.stringify({type:'ready',lease_id:frame.lease_id,connection_id:'connection-'+sockets.length})}));}}
+  send(payload){const frame=JSON.parse(payload);if(frame.type==='auth'){auths.push(frame);queueMicrotask(()=>this.onmessage?.({data:JSON.stringify({type:'ready',lease_id:frame.lease_id,connection_id:'connection-'+sockets.length,...(frame.binding_id.startsWith('all-')?{scope:'all',expires_at:Date.now()+86400000}:{})})}));}}
   close(){this.readyState=3;queueMicrotask(()=>this.onclose?.());}
  }
  Object.defineProperty(globalThis,'crypto',{value:webcrypto,configurable:true});
@@ -181,4 +181,32 @@ test('All websites: the scope is requested only on demand, checked on every step
  // A server without scope support answers an All websites request plainly.
  globalThis.fetch=async()=>new Response(JSON.stringify({ok:false,error:'unknown field `scope`'}),{status:422,headers:{'Content-Type':'application/json'}});
  const old=await f.rpc('pair.start',{site,scope:'all'});assert.equal(old.ok,false);assert.match(old.error,/does not support All websites/);
+});
+
+test('the toolbar popup switches the owner pairing to All websites in one click and starts control there',async()=>{
+ const f=await fixture();const proposal=await f.begin();
+ assert.equal((await f.rpc('pair.confirm',{site,from:f.from,id:proposal.id,binding_id:proposal.binding.id,server_origin:server})).ok,true);
+ const popup={id:'pair-control',url:'chrome-extension://pair-control/control.html?tab=1'},requests=[],previous=globalThis.fetch;
+ const json=(status,body)=>({ok:status<400,status,json:async()=>body});
+ globalThis.fetch=async(url,init)=>{
+  if(url.endsWith('/all-sites')){requests.push({url,auth:init.headers.Authorization,method:init.method});return json(200,{ok:true,data:{id:'all-1',origin:site,session:'agent-1',session_label:'Agent 1',company_id:1,scope:'all',expires_at:Math.floor(Date.now()/1000)+86400,owner_paired:true,token:'private-all-token-0123456789abcdef0123'}});}
+  return previous(url,init);
+ };
+ try{
+  assert.equal((await f.rpc('popup.status',{tabId:1},popup)).data.scope,'origin');
+  // Only the toolbar popup may ask.
+  assert.equal((await f.rpc('popup.allSites',{tabId:1},f.options())).ok,false);assert.equal(requests.length,0);
+  const result=await f.rpc('popup.allSites',{tabId:1},popup);
+  assert.equal(result.ok,true,result.error);assert.equal(result.data.state,'active');assert.equal(result.data.scope,'all');
+  assert.deepEqual(requests,[{url:server+'/api/browser/bindings/binding-1/all-sites',auth:'Bearer private-binding-1',method:'POST'}]);
+  assert.equal(f.auths.at(-1).binding_id,'all-1');assert.equal(f.auths.at(-1).token,'private-all-token-0123456789abcdef0123');
+  assert.equal(f.local.connection.bindings[site].scope,'all');assert.equal(JSON.stringify(result).includes('private-'),false);
+  assert.equal(f.icon.get(1).color,'#c62828','red All websites badge');
+  // A server without the endpoint, or one that refuses: a clear message, nothing stored.
+  globalThis.fetch=async(url,init)=>url.endsWith('/all-sites')?json(404,{ok:false,error:'not found'}):previous(url,init);
+  const old=await f.rpc('popup.allSites',{tabId:1},popup);assert.equal(old.ok,false);assert.match(old.error,/Update Supermux/);
+  globalThis.fetch=async(url,init)=>url.endsWith('/all-sites')?json(403,{ok:false,error:'only a pairing the Supermux owner made can switch to All websites'}):previous(url,init);
+  const refused=await f.rpc('popup.allSites',{tabId:1},popup);assert.equal(refused.ok,false);assert.match(refused.error,/owner/);
+  assert.equal(f.local.connection.bindings[site].id,'all-1');
+ }finally{globalThis.fetch=previous;await f.rpc('popup.stop',{tabId:1},popup);}
 });

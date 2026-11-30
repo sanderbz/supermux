@@ -18,7 +18,8 @@ export interface BrowserBinding {
   expires_at?: number | null
 }
 
-/** The server refuses to claim an "All websites" code until it is approved explicitly. */
+/** The server answers an "All websites" code with this and claims nothing until
+ * the same code is posted again with an explicit `scope: "all"` (owner only). */
 export interface BrowserScopeApproval {
   approval_required: 'all'
   origin: string
@@ -29,9 +30,6 @@ const needsApproval = (value: BrowserBinding | BrowserScopeApproval): value is B
 const allSitesUntil = (seconds?: number | null) => seconds
   ? new Date(seconds * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })
   : ''
-// Rare, owner-only UI: loaded on demand to keep it off the entry path.
-const AllSitesApproval = React.lazy(() => import('./all-sites-approval').then(m => ({ default: m.AllSitesApproval })))
-const AllSitesPaired = React.lazy(() => import('./all-sites-approval').then(m => ({ default: m.AllSitesPaired })))
 
 export const supportsBrowserFeedback = (provider: string | undefined) => provider === 'claude' || provider === 'codex'
 
@@ -83,7 +81,6 @@ export function BrowserFeedbackCard({ session, label, remote = false }: { sessio
   const [error, setError] = React.useState('')
   const [pairedOrigin, setPairedOrigin] = React.useState('')
   const [pairedAll, setPairedAll] = React.useState<BrowserBinding | null>(null)
-  const [approval, setApproval] = React.useState<(BrowserScopeApproval & { code: string }) | null>(null)
   const [copied, setCopied] = React.useState<'server' | 'chrome' | ''>('')
   const mounted = React.useRef(true)
   const copyTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -104,7 +101,7 @@ export function BrowserFeedbackCard({ session, label, remote = false }: { sessio
 
   React.useEffect(() => {
     mounted.current = true; epoch.current++
-    setBindings([]); setCode(''); setPairedOrigin(''); setPairedAll(null); setApproval(null); setError(''); setPairing(false); setRevoking(null); setCopied('')
+    setBindings([]); setCode(''); setPairedOrigin(''); setPairedAll(null); setError(''); setPairing(false); setRevoking(null); setCopied('')
     if (allowed) void load()
     else setLoading(false)
     const refresh = (event: Event) => {
@@ -131,18 +128,20 @@ export function BrowserFeedbackCard({ session, label, remote = false }: { sessio
     await claim(code)
   }
 
-  // An "All websites" code is claimed only after the red approval below; the
-  // server answers the first attempt with approval_required and claims nothing.
-  async function claim(claimCode: string, scope?: 'all') {
+  // An "All websites" code: the server answers the first attempt with
+  // approval_required and claims nothing; claim it again at once with the
+  // explicit scope. The server still refuses that for anyone but the owner.
+  async function claim(claimCode: string) {
     if (!allowed || remote || pairing) return
     const version = epoch.current
     setPairing(true); setError(''); setPairedOrigin(''); setPairedAll(null)
     try {
-      const result = await browserFeedbackApi.pair(session, claimCode, scope)
+      let result = await browserFeedbackApi.pair(session, claimCode)
       if (!mounted.current || epoch.current !== version) return
-      if (needsApproval(result)) { setApproval({ ...result, code: claimCode }); return }
+      if (needsApproval(result)) result = await browserFeedbackApi.pair(session, claimCode, 'all')
+      if (!mounted.current || epoch.current !== version) return
+      if (needsApproval(result)) { setError('Pairing failed. Check the code and try again.'); return }
       const binding = result
-      setApproval(null)
       setBindings(current => [...current.filter(item => item.id !== binding.id), binding])
       if (binding.scope === 'all') setPairedAll(binding)
       else setPairedOrigin(binding.origin)
@@ -195,7 +194,7 @@ export function BrowserFeedbackCard({ session, label, remote = false }: { sessio
           <ol className="list-decimal space-y-2 pl-4 text-[11px] leading-relaxed text-muted-foreground">
             <li>Download the ZIP above and unzip it on your desktop. Pairing and connection management also work from your phone.</li>
             <li>In desktop Chrome, open <code className="select-all rounded bg-muted px-1 py-0.5 text-[10px] text-foreground">chrome://extensions</code>, enable <strong className="font-medium text-foreground">Developer mode</strong>, then choose <strong className="font-medium text-foreground">Load unpacked</strong> and select the extracted folder.<button type="button" onClick={() => void copyAddress('chrome://extensions', 'chrome')} className="mt-1 flex min-h-11 items-center gap-1.5 rounded-lg text-[10px] text-foreground focus-visible:ring-2 focus-visible:ring-ring">{copied === 'chrome' ? <Check aria-hidden className="size-3" /> : <Copy aria-hidden className="size-3" />}{copied === 'chrome' ? 'Chrome address copied' : 'Copy chrome://extensions'}</button></li>
-            <li>Pin Supermux in Chrome. On the website you want to annotate, click its icon and choose <strong className="font-medium text-foreground">Connect</strong>. If asked, use this server address. Enter the four-digit code below, then return to the extension, check the website and agent, and click <strong className="font-medium text-foreground">Connect and allow control</strong>.</li>
+            <li>Pin Supermux in Chrome. On the website you want to annotate, click its icon and choose <strong className="font-medium text-foreground">Connect</strong>. If asked, use this server address. Enter the four-digit code below, then return to the extension, check the website and agent, and click <strong className="font-medium text-foreground">Connect and allow control</strong>. An All websites code needs no extra click: control starts by itself.</li>
           </ol>
           <div><p className="mb-1 text-[9px] uppercase tracking-[.12em] text-muted-foreground">Your Supermux server</p><div className="flex items-center gap-2 rounded-lg border border-border bg-background pl-2.5"><code className="min-w-0 flex-1 select-all truncate text-[10px] text-foreground" title={endpoint}>{endpoint}</code><button type="button" onClick={() => void copyAddress(endpoint, 'server')} aria-label={copied === 'server' ? 'Server address copied' : 'Copy server address'} className="grid size-11 shrink-0 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-fill-soft focus-visible:ring-2 focus-visible:ring-ring">{copied === 'server' ? <Check aria-hidden className="size-3.5" /> : <Copy aria-hidden className="size-3.5" />}</button></div></div>
           <p className="text-[10px] leading-relaxed text-muted-foreground">Connect and allow control lets the connected agent use the tab you paired from. Later, Allow control on the page does the same in one click. Stop ends control.</p>
@@ -213,10 +212,7 @@ export function BrowserFeedbackCard({ session, label, remote = false }: { sessio
         </div>
       </form> : <p className="text-[11px] leading-relaxed text-muted-foreground">{viewer.kind === 'pending' ? 'Checking your access…' : 'Sign in to pair a website with this agent.'}</p>}
       {error && <div className="rounded-lg border border-status-error/20 bg-status-error/5 p-3"><p role="alert" className="text-[11px] leading-relaxed text-status-error">{error}</p>{allowed && <button type="button" onClick={() => { setError(''); void load() }} className="mt-1 flex min-h-11 items-center gap-1.5 text-[11px] text-muted-foreground"><RefreshCw aria-hidden className="size-3" />Refresh connections</button>}</div>}
-      {(approval || pairedAll) && <React.Suspense fallback={null}>
-        {approval && <AllSitesApproval id={`${inputId}-all`} label={label} approval={approval} pairing={pairing} onApprove={() => void claim(approval.code, 'all')} onCancel={() => { setApproval(null); setCode('') }} />}
-        {pairedAll && <AllSitesPaired binding={pairedAll} until={allSitesUntil(pairedAll.expires_at)} />}
-      </React.Suspense>}
+      {pairedAll && <p role="status" data-testid="browser-all-sites-paired" className="flex gap-2 rounded-lg bg-status-ready/10 p-3 text-[11px] leading-relaxed text-status-ready-ink"><Check aria-hidden className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 break-all">Code accepted for All websites until {allSitesUntil(pairedAll.expires_at)} (started on {pairedAll.origin}). Control starts in the extension automatically. Disconnect below ends it at any time.</span></p>}
       {pairedOrigin && <p role="status" className="flex gap-2 rounded-lg bg-status-ready/10 p-3 text-[11px] leading-relaxed text-status-ready-ink"><Check aria-hidden className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 break-all">Code accepted for {pairedOrigin}. Return to the extension to confirm this website and agent and allow control in one click.</span></p>}
     </div>
     {allowed && <div className="border-t border-border bg-fill-soft/20 px-4 py-3">

@@ -70,6 +70,7 @@ pub fn public_router_for(state: AppState) -> Router {
     Router::new()
         .route("/api/browser/pairings", post(create_pairing))
         .route("/api/browser/pairings/{id}", get(poll_pairing))
+        .route("/api/browser/bindings/{id}/all-sites", post(renew_all_sites))
         .route("/api/browser/feedback", post(accept_feedback))
         .route("/api/browser/feedback/{id}", get(feedback_status))
         .layer(DefaultBodyLimit::max(payload::MAX_BODY))
@@ -188,7 +189,8 @@ async fn binding_summary(state: &AppState, b: &store::Binding) -> Result<Value, 
     Ok(
         json!({"id":b.id,"origin":b.origin,"session":b.session,"session_label":label,
         "company_id":b.company_id,"company_label":company_label,"control_connected":state.browser_control.connected(&b.id),
-        "scope":b.scope,"expires_at":b.expires_at}),
+        "scope":b.scope,"expires_at":b.expires_at,
+        "owner_paired":owner_paired(state, b).await.unwrap_or(false)}),
     )
 }
 async fn poll_pairing(
@@ -230,6 +232,15 @@ pub(crate) async fn binding_is_current(
     state: &AppState,
     b: &store::Binding,
 ) -> Result<bool, AppError> {
+    binding_is_current_at(state, b, now()).await
+}
+/// [`binding_is_current`] with the All websites expiry checked against `at`
+/// (`i64::MIN` ignores it: everything else must still hold).
+async fn binding_is_current_at(
+    state: &AppState,
+    b: &store::Binding,
+    at: i64,
+) -> Result<bool, AppError> {
     if b.revoked_at.is_some() {
         return Ok(false);
     }
@@ -241,7 +252,7 @@ pub(crate) async fn binding_is_current(
     }
     if b.all_sites() {
         // Hard 24 h expiry, and only ever the owner's capability.
-        if b.expires_at.is_none_or(|at| at <= now()) {
+        if b.expires_at.is_none_or(|expiry| expiry <= at) {
             return Ok(false);
         }
         if let Some(user_id) = b.paired_by_user_id {
@@ -270,6 +281,116 @@ pub(crate) async fn binding_is_current(
     }
     Ok(true)
 }
+/// Was this binding paired by the Supermux owner: the owner token (no
+/// claiming user) or the company-unscoped human with role `owner`? Bindings
+/// from before claimant tracking (migration 45) also have no claiming user but
+/// may have been claimed by an admin, so those never count.
+pub(crate) async fn owner_paired(state: &AppState, b: &store::Binding) -> Result<bool, AppError> {
+    if b.paired_by_company_id.is_some() {
+        return Ok(false);
+    }
+    match b.paired_by_user_id {
+        Some(user_id) => Ok(db::human_users::get(&state.pool, user_id)
+            .await?
+            .is_some_and(|u| u.company_id.is_none() && u.role == "owner")),
+        None => {
+            let created: Option<i64> =
+                sqlx::query_scalar("SELECT created_at FROM browser_feedback_bindings WHERE id=?")
+                    .bind(&b.id)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            let tracked_since: Option<i64> = sqlx::query_scalar(
+                "SELECT CAST(strftime('%s', installed_on) AS INTEGER) FROM _sqlx_migrations WHERE version=45",
+            )
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten();
+            Ok(matches!((created, tracked_since), (Some(c), Some(t)) if c >= t))
+        }
+    }
+}
+
+/// `POST /api/browser/bindings/{id}/all-sites` (bearer: that binding's token).
+/// One click in the extension: a binding the owner paired (one website, or an
+/// active or expired All websites one) yields a new All websites binding for
+/// the same agent, expiring 24 h from now, without a new code. The previous
+/// binding is left as it is (an All websites one still ends at its own expiry).
+async fn renew_all_sites(
+    State(state): State<AppState>,
+    Path(binding_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let source = store::binding_for_token(&state.pool, &hash(bearer(&headers)?))
+        .await?
+        .filter(|b| b.id == binding_id)
+        .ok_or(AppError::Unauthorized)?;
+    // Everything but the 24 h expiry must still hold: not revoked, the agent
+    // unarchived and in the binding's company, the claimant unchanged.
+    if !binding_is_current_at(&state, &source, i64::MIN).await? {
+        return Err(AppError::Unauthorized);
+    }
+    if !owner_paired(&state, &source).await? {
+        return Err(AppError::Forbidden(
+            "only a pairing the Supermux owner made can switch to All websites; pair again with an All websites code".into(),
+        ));
+    }
+    let lock = state.lock_for(&source.session);
+    let _guard = lock.lock().await;
+    local_workspace(&state, &source.session).await?;
+    let at = now();
+    let mut tx = state.pool.begin().await?;
+    if !store::admit(&mut tx, "all-sites-renew", 20, at).await? {
+        tx.commit().await?;
+        return Err(AppError::TooManyRequests(
+            "too many All websites requests; retry in one minute".into(),
+        ));
+    }
+    // Re-read inside the write transaction: a revocation or claimant change
+    // after the checks above cannot slip past.
+    let still: Option<(Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT revoked_at,paired_by_user_id,paired_by_company_id FROM browser_feedback_bindings WHERE id=? AND token_hash=?",
+    )
+    .bind(&source.id)
+    .bind(&source.token_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if still != Some((None, source.paired_by_user_id, source.paired_by_company_id)) {
+        return Err(AppError::Unauthorized);
+    }
+    if let Some(user_id) = source.paired_by_user_id {
+        let current: Option<(Option<i64>, String)> =
+            sqlx::query_as("SELECT company_id,role FROM human_users WHERE id=?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if !matches!(current, Some((None, ref role)) if role == "owner") {
+            return Err(AppError::Forbidden(
+                "only a pairing the Supermux owner made can switch to All websites".into(),
+            ));
+        }
+    }
+    let new_id = id("bb");
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let expires_at = at + state.browser_control.all_sites_ttl_secs();
+    sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,company_id,paired_by_user_id,paired_by_company_id,scope,expires_at) VALUES(?,?,?,?,?,?,?,?,'all',?)")
+        .bind(&new_id).bind(&source.origin).bind(&source.session).bind(hash(&token)).bind(at)
+        .bind(source.company_id).bind(source.paired_by_user_id).bind(source.paired_by_company_id).bind(expires_at)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    let b = store::binding(&state.pool, &new_id).await?.unwrap();
+    db::audit::log(
+        &state.pool,
+        "browser_extension",
+        "browser_feedback.all_sites",
+        &b.session,
+        json!({"binding":new_id,"from":source.id,"origin":b.origin,"expires_at":expires_at}),
+    )
+    .await?;
+    let mut summary = binding_summary(&state, &b).await?;
+    summary["token"] = json!(token);
+    Ok(success(summary))
+}
+
 struct LocalWorkspace {
     workspace: PathBuf,
     // Company evidence belongs to the company, even when an authorized agent
@@ -2761,6 +2882,92 @@ mod tests {
         let b = store::binding(&state.pool, &id).await.unwrap().unwrap();
         assert!(b.revoked_at.is_some());
         assert!(!binding_is_current(&state, &b).await.unwrap());
+        cleanup(state, dir).await;
+    }
+
+    /// Pairs `origin` with scope `scope` as `ctx` (None = owner token); returns
+    /// (binding id, extension token = the poll token).
+    async fn paired_as(state: &AppState, app: &Router, ctx: Option<&AuthContext>, scope: &str) -> (String, String) {
+        let body = if scope == "all" { json!({"origin":"https://example.test","scope":"all"}) } else { json!({"origin":"https://example.test"}) };
+        let p = start_pairing(app, body).await;
+        let claim = if scope == "all" { json!({"code":p["code"],"scope":"all"}) } else { json!({"code":p["code"]}) };
+        let (status, b) = match ctx {
+            None => request(app, Method::POST, "/api/sessions/agent/browser-pairings", Some(TOKEN), Some(claim)).await,
+            Some(ctx) => scoped_request(state, ctx, Method::POST, "/api/sessions/agent/browser-pairings", Some(claim)).await,
+        };
+        assert_eq!(status, StatusCode::OK, "{b}");
+        (b["data"]["id"].as_str().unwrap().into(), p["poll_token"].as_str().unwrap().into())
+    }
+    async fn renew(app: &Router, id: &str, token: &str) -> (StatusCode, Value) {
+        request(app, Method::POST, &format!("/api/browser/bindings/{id}/all-sites"), Some(token), None).await
+    }
+
+    #[tokio::test]
+    async fn an_owner_pairing_switches_to_all_websites_without_a_code() {
+        let (state, app, dir) = setup().await;
+        // One website, paired with the owner token.
+        let (id, token) = paired_as(&state, &app, None, "origin").await;
+        let (status, body) = renew(&app, &id, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let b = &body["data"];
+        assert_eq!(b["scope"], "all");
+        assert_eq!(b["origin"], "https://example.test");
+        assert_eq!(b["session"], "agent");
+        assert_eq!(b["owner_paired"], true);
+        assert_ne!(b["id"], id.as_str());
+        let new_token = b["token"].as_str().unwrap().to_owned();
+        assert!(new_token.len() >= 32 && new_token != token);
+        let expires = b["expires_at"].as_i64().unwrap();
+        assert!((expires - now() - sites::ALL_SITES_TTL_SECS).abs() <= 5, "{expires}");
+        let all = store::binding_for_token(&state.pool, &hash(&new_token)).await.unwrap().unwrap();
+        assert!(all.all_sites() && binding_is_current(&state, &all).await.unwrap());
+        // The single-website binding is left as it was.
+        let old = store::binding(&state.pool, &id).await.unwrap().unwrap();
+        assert!(old.revoked_at.is_none() && !old.all_sites());
+        // An expired All websites binding renews too, for 24 h from now.
+        sqlx::query("UPDATE browser_feedback_bindings SET expires_at=? WHERE id=?")
+            .bind(now() - 10).bind(&all.id).execute(&state.pool).await.unwrap();
+        let (status, body) = renew(&app, &all.id, &new_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["data"]["expires_at"].as_i64().unwrap() > now() + 3600);
+        // Token and id must belong together; a revoked binding renews nothing.
+        assert_eq!(renew(&app, &id, &new_token).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(renew(&app, &id, "x".repeat(40).as_str()).await.0, StatusCode::UNAUTHORIZED);
+        sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=1 WHERE id=?").bind(&id).execute(&state.pool).await.unwrap();
+        assert_eq!(renew(&app, &id, &token).await.0, StatusCode::UNAUTHORIZED);
+        // An archived agent renews nothing either.
+        let (id2, token2) = paired_as(&state, &app, None, "origin").await;
+        sqlx::query("UPDATE sessions SET archived=1 WHERE name='agent'").execute(&state.pool).await.unwrap();
+        assert_eq!(renew(&app, &id2, &token2).await.0, StatusCode::UNAUTHORIZED);
+        cleanup(state, dir).await;
+    }
+
+    #[tokio::test]
+    async fn only_owner_pairings_switch_to_all_websites() {
+        let (state, app, dir) = setup().await;
+        // The company-unscoped human owner may.
+        let owner = unscoped_human(&state, "owner2@example.test", "owner").await;
+        let (id, token) = paired_as(&state, &app, Some(&owner), "origin").await;
+        let (status, body) = renew(&app, &id, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let renewed = store::binding(&state.pool, body["data"]["id"].as_str().unwrap()).await.unwrap().unwrap();
+        let AuthContext::Human { user_id, .. } = owner else { unreachable!() };
+        assert_eq!(renewed.paired_by_user_id, Some(user_id));
+        // An unscoped admin may not.
+        let admin = unscoped_human(&state, "admin2@example.test", "admin").await;
+        let (id, token) = paired_as(&state, &app, Some(&admin), "origin").await;
+        let (status, body) = renew(&app, &id, &token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        // A binding from before claimant tracking (no claiming user, older
+        // than migration 45) may have been an admin's: it may not either.
+        sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at) VALUES('bb_legacy','https://example.test','agent',?,1)")
+            .bind(hash(&"l".repeat(43))).execute(&state.pool).await.unwrap();
+        assert_eq!(renew(&app, "bb_legacy", &"l".repeat(43)).await.0, StatusCode::FORBIDDEN);
+        // A company member may not.
+        let (member, _, _) = company_member(&state, &dir).await;
+        let (token, id) = pair_as_member(&state, &app, &member).await;
+        let (status, body) = renew(&app, &id, &token).await;
+        assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED), "{status} {body}");
         cleanup(state, dir).await;
     }
 

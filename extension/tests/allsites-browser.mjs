@@ -1,6 +1,7 @@
-// Real Chromium: an All websites pairing needs the red confirmation, then the
-// controlled tab may leave the paired website (nothing drawn on any page; the
-// toolbar popup and a red badge show it), and landing on a blocked site ends control.
+// Real Chromium: All websites is one click (the code is requested at once and
+// control starts when it is claimed), then the controlled tab may leave the
+// paired website (nothing drawn on any page; the toolbar popup and a red badge
+// show it), and landing on a blocked site ends control.
 import {chromium} from '../../web/node_modules/playwright/index.mjs';
 import {createRequire} from 'node:module';
 import {mkdtemp,rm,cp,readFile,writeFile} from 'node:fs/promises';
@@ -49,19 +50,17 @@ try{
   const opened=context.waitForEvent('page');await page.mouse.click(point.x,point.y);const settings=await opened;
   stage('single-website code first');await settings.locator('#code').filter({hasText:'1111'}).waitFor();
   assert.deepEqual(pairings,[{origin:site}]);
-  stage('red confirmation before the request');await settings.locator('#scope-all').click();
-  await settings.locator('#all-sites-warning:not([hidden])').waitFor();
-  assert.match(await settings.locator('#all-sites-warning').innerText(),/any website[\s\S]*logged-in accounts[\s\S]*24 hours[\s\S]*except blocked sites/);
-  assert.equal(pairings.length,1,'choosing All websites alone sends nothing');
-  assert.equal(await settings.locator('#all-sites-warning').evaluate(e=>getComputedStyle(e).backgroundColor),'rgb(253, 241, 236)');
-  await settings.locator('#confirm-all').click();await settings.locator('#code').filter({hasText:'7777'}).waitFor();
+  stage('one click requests the All websites code');await settings.locator('#scope-all').click();
+  await settings.locator('#code').filter({hasText:'7777'}).waitFor();
   assert.deepEqual(pairings[1],{origin:site,scope:'all'});
-  claimed=true;
-  stage('consent shows scope');await settings.locator('#confirmation:not([hidden])').waitFor();
-  assert.match(await settings.locator('#confirm-scope').innerText(),/^All websites · until/);
-  assert.equal(await settings.locator('#confirm').innerText(),'Connect and allow control on all websites');
-  assert.equal(auth,null);await settings.locator('#confirm').click();
-  await until(()=>assert.equal(ready?.connection_id,'fixture-connection'),'control after consent');
+  assert.equal(await settings.locator('#all-sites-warning').count(),0,'no red warning step');
+  assert.match(await settings.locator('#code-scope').innerText(),/^All websites for 24 hours, except blocked sites/);
+  assert.notEqual(await settings.locator('#code-scope').evaluate(e=>getComputedStyle(e).color),'rgb(143, 47, 25)','a plain line, not red');
+  assert.equal(auth,null);
+  stage('claimed: control starts without another click');claimed=true;
+  await until(()=>assert.equal(ready?.connection_id,'fixture-connection'),'control once the code is claimed');
+  assert.equal(await settings.locator('#confirmation').isHidden(),true,'no consent screen');
+  await until(async()=>assert.match(await settings.locator('#connected-site').innerText(),/now controls the tab you started from and may use other websites until/),'connected summary');
   stage('red badge, nothing on the paired website');
   await until(async()=>{const i=await icon(worker,tabId);assert.deepEqual([i.text,i.popup,i.color],['ON','control.html','198,40,40']);assert.match(i.title,/^Supermux: Release agent controls this tab \(All websites until /);},'red All websites badge');
   await cornerIsFree(page);
@@ -96,5 +95,5 @@ try{
   assert.equal(await page.evaluate(()=>!!document.querySelector('[data-supermux-control],[data-supermux-overlay]')),false,'nothing of the extension on the blocked site');
   await until(async()=>assert.equal((await icon(worker,tabId)).text,''),'badge cleared on the blocked site');
   await popup.reload();await until(async()=>assert.match(await popup.locator('#message').textContent(),/agents may not use this website/),'popup explains the blocked site');
-  console.log(JSON.stringify({passed:'red confirmation before request, scope on consent, red badge and free corner on paired and other website, popup Stop and Allow again, blocked navigate refused, blocked landing ends control'}));
+  console.log(JSON.stringify({passed:'one-click All websites code and automatic start once claimed, red badge and free corner on paired and other website, popup Stop and Allow again, blocked navigate refused, blocked landing ends control'}));
 }catch(e){console.log("frames:",JSON.stringify(frames.filter(f=>f.type!=="ping").map(f=>({...f,token:undefined,results:undefined}))));throw e;}finally{stage("cleanup");await context?.close();for(const client of wss?.clients||[])client.terminate();wss?.close();server?.closeAllConnections?.();await new Promise(r=>server?.close(r)||r());await rm(profile,{recursive:true,force:true});}

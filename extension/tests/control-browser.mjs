@@ -116,11 +116,22 @@ try {
   stage('cancel and no replay');const pendingAction=call([{action:'evaluate',expression:'new Promise(r=>{window.actionStarted=true;setTimeout(()=>r(1),250);})'},{action:'evaluate',expression:'window.mustNotRun=true'}],2000);
   await page.waitForFunction(()=>window.actionStarted===true);await press('stop');await until(async()=>assert.equal(await control(popup),'Allow control'),'Stop during pending action');await new Promise(r=>setTimeout(r,350));assert.equal(await page.evaluate(()=>window.mustNotRun),undefined,'Stop prevents later step');
   pendingAction.catch(()=>{});for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(new Error('Stopped fixture batch'));}pending.clear();
-  stage('Chrome detach ends control');socket=null;await press('allow');await until(async()=>{assert.ok(socket);assert.equal(await control(popup),'Stop');},'Allow after Stop');
-  // Chrome's "is being debugged" Cancel fires onDetach (unit-tested). A detach
-  // that bypasses onDetach (here: the extension's own) ends control at the next command.
+  stage('Chrome detach heals');socket=null;await press('allow');await until(async()=>{assert.ok(socket);assert.equal(await control(popup),'Stop');},'Allow after Stop');
+  // Chrome's "is being debugged" Cancel fires onDetach(canceled_by_user) and
+  // ends control (unit-tested). Any other detach re-attaches. Here the debugger
+  // is detached from a privileged context (the extension's own worker), which
+  // Chrome does not report to onDetach: the next command finds it detached.
+  const healedSocket=socket,healedLease=auth.lease_id;
+  for(let round=1;round<=3;round++){
+    await worker.evaluate(id=>chrome.debugger.detach({tabId:id}),tabId);
+    const failed=await call([{action:'evaluate',expression:'1'}]);assert.equal(failed.ok,false);assert.equal(failed.error.code,'debugger_detached',JSON.stringify(failed.error));
+    const healed=await okay([{action:'evaluate',expression:'document.title'},{action:'click',selector:'#approve'}]);assert.equal(healed[0],'Release checklist');
+    assert.equal(socket,healedSocket,'the same WebSocket');assert.equal(auth.lease_id,healedLease,'the same lease');
+    assert.equal(await control(popup),'Stop');assert.equal((await icon(worker,tabId)).text,'ON');
+  }
+  stage('Chrome detaching again and again ends control');
   await worker.evaluate(id=>chrome.debugger.detach({tabId:id}),tabId);
   const afterDetach=call([{action:'evaluate',expression:'1'}]);afterDetach.catch(()=>{});
-  await until(async()=>{assert.equal(await control(popup),'Allow control');assert.match(await popup.locator('#message').textContent(),/Chrome stopped browser control/);assert.equal((await icon(worker,tabId)).text,'');},'Chrome detach ends control');
-  console.log(JSON.stringify({screenshot:screenshotFile,passed:'popup Allow/Stop, free page corner, badge, Chrome detach, trusted React click/fill, nonzero-offset iframe, delayed navigation, screenshot, lease renewal',benchmark:{batch:stats(true),separate:stats(false)},progress_frames:progressCount}));
+  await until(async()=>{assert.equal(await control(popup),'Allow control');assert.match(await popup.locator('#message').textContent(),/kept detaching/);assert.equal((await icon(worker,tabId)).text,'');},'repeated Chrome detach ends control');
+  console.log(JSON.stringify({screenshot:screenshotFile,passed:'popup Allow/Stop, free page corner, badge, Chrome detach heals 3x then ends, trusted React click/fill, nonzero-offset iframe, delayed navigation, screenshot, lease renewal',benchmark:{batch:stats(true),separate:stats(false)},progress_frames:progressCount}));
 }finally{stage('cleanup');for(const wait of pending.values())clearTimeout(wait.timer);await context?.close();for(const client of wss?.clients||[])client.terminate();wss?.close();server?.closeAllConnections();await new Promise(r=>server?.close(r)||r());await rm(profile,{recursive:true,force:true});}

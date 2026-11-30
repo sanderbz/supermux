@@ -26,9 +26,11 @@ const nodeDescription = `function(){
 
 // `navigable(url)` returns null when the binding may go there, or the refusal
 // code ('origin_changed' / 'blocked_site'). Without it: exact `origin` only.
-export function createCdpController({send, origin, navigable=url=>new URL(url).origin===origin?null:'origin_changed', check, onMainNavigation}) {
+// `generation` starts element refs past those of an earlier controller for
+// the same tab, so a ref from before a re-attach never names a new element.
+export function createCdpController({send, origin, navigable=url=>new URL(url).origin===origin?null:'origin_changed', check, onMainNavigation, generation:firstGeneration=0}) {
   const refuse=(why,message)=>error(why,why==='blocked_site'?'Agents may not open this website (accounts, payments, banks, government, password managers or Supermux itself).':message);
-  let generation = 0, mainFrame = null, refs = new Map(), serial = 0;
+  let generation = firstGeneration, mainFrame = null, refs = new Map(), serial = 0;
   const childSessions = new Map(), contexts = new Map(), initialization = new Set();
   const frameDocuments = new Map(), frameParents = new Map();
   const scope = frame => ({sessionId: contexts.get(frame)?.sessionId||childSessions.get(frame)||undefined, contextId: contexts.get(frame)?.id});

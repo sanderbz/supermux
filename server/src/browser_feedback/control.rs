@@ -28,10 +28,31 @@ pub const CONTROL_LEASE: Duration = Duration::from_secs(60 * 60);
 /// instead of ending control. Nothing is granted while it fails: batches still
 /// need a successful check. Control ends only if it keeps failing this long.
 const CHECK_RETRY_WINDOW: Duration = Duration::from_secs(60);
+/// A tab whose WebSocket dropped may re-authenticate with the same binding,
+/// tab key and lease id within this window and keep its target id, lease and
+/// current origin, so the agent's target stays valid across the reconnect.
+const RESUME_WINDOW: Duration = Duration::from_secs(120);
+/// Live control tabs per binding (a controlled tab plus its popups).
+pub const MAX_TABS_PER_BINDING: usize = 8;
+
+/// One control activation per (binding id, tab key). An extension that sends
+/// no `tab` in its auth frame (0.5.0 and older) uses `None`, so a second tab
+/// of the same binding replaces the first exactly as before.
+type PeerKey = (String, Option<String>);
+/// What survives a dropped connection for [`RESUME_WINDOW`].
+struct Resumable {
+    lease_id: String,
+    target: String,
+    lease_until: tokio::time::Instant,
+    current_origin: String,
+    opener: Option<String>,
+    at: tokio::time::Instant,
+}
 
 #[derive(Default)]
 pub struct ControlBridge {
-    peers: Mutex<HashMap<String, Arc<Peer>>>,
+    peers: Mutex<HashMap<PeerKey, Arc<Peer>>>,
+    resumable: Mutex<HashMap<PeerKey, Resumable>>,
     cancelled: Mutex<HashMap<(String, String, String), tokio::time::Instant>>,
     /// Test-only shorter lease in milliseconds; 0 means [`CONTROL_LEASE`].
     lease_override_ms: AtomicU64,
@@ -44,7 +65,12 @@ struct Peer {
     binding: store::Binding,
     target: String,
     lease_id: String,
-    url: String,
+    /// The extension's tab key (several tabs per binding); `None` for old
+    /// extensions.
+    tab: Option<String>,
+    /// Target of the controlled tab that opened this one (a popup).
+    opener: Option<String>,
+    url: Mutex<String>,
     title: String,
     tx: mpsc::Sender<Value>,
     pending: Mutex<Option<Pending>>,
@@ -66,6 +92,8 @@ struct Pending {
 fn interrupted(id: &str, completed: usize, code: &str, reason: Option<&str>) -> Value {
     let message = if matches!(code, "timeout" | "cancelled") {
         "The batch ended before its outcome was confirmed. Inspect the page before trying again."
+    } else if matches!(code, "disconnected" | "reconnected") {
+        "The browser connection dropped during this batch. The tab reconnects by itself and keeps its target (list connected tabs if it does not); inspect the page before trying again."
     } else {
         "Control ended before the batch outcome was confirmed. Inspect the page before trying again."
     };
@@ -106,13 +134,18 @@ impl Peer {
             binding,
             target: super::id("bct"),
             lease_id,
-            url,
+            tab: None,
+            opener: None,
+            url: Mutex::new(url),
             title,
             tx,
             pending: Mutex::new(None),
             lease_until: Mutex::new(tokio::time::Instant::now() + lease),
             ended: Mutex::new(None),
         }
+    }
+    fn key(&self) -> PeerKey {
+        (self.binding.id.clone(), self.tab.clone())
     }
     fn stop(&self, code: &str, reason: Option<&str>) {
         self.ended
@@ -145,7 +178,7 @@ impl Peer {
 }
 impl ControlBridge {
     pub fn connected(&self, binding: &str) -> bool {
-        self.peers.lock().unwrap().contains_key(binding)
+        self.peers.lock().unwrap().keys().any(|(b, _)| b == binding)
     }
     pub(crate) fn all_sites_ttl_secs(&self) -> i64 {
         match self.all_sites_ttl_override_secs.load(Ordering::Relaxed) {
@@ -164,33 +197,121 @@ impl ControlBridge {
             ms => Duration::from_millis(ms),
         }
     }
+    /// Ends every tab of this binding (and forgets its resumable tabs).
     pub fn revoke(&self, binding: &str) {
-        if let Some(peer) = self.peers.lock().unwrap().remove(binding) {
+        self.resumable
+            .lock()
+            .unwrap()
+            .retain(|(b, _), _| b != binding);
+        let ended: Vec<Arc<Peer>> = {
+            let mut peers = self.peers.lock().unwrap();
+            let keys: Vec<PeerKey> = peers.keys().filter(|(b, _)| b == binding).cloned().collect();
+            keys.iter().filter_map(|k| peers.remove(k)).collect()
+        };
+        for peer in ended {
             peer.stop("revoked", None);
         }
     }
-    fn register(&self, peer: Arc<Peer>) {
-        if let Some(old) = self
-            .peers
+    /// Registers an activation. The same key replaces its previous activation
+    /// (`reconnected` when this one resumes it, else `replaced`). A new key
+    /// beyond [`MAX_TABS_PER_BINDING`] live tabs is refused (`false`).
+    fn register(&self, peer: Arc<Peer>) -> bool {
+        let key = peer.key();
+        let mut peers = self.peers.lock().unwrap();
+        if !peers.contains_key(&key)
+            && peers.keys().filter(|(b, _)| *b == key.0).count() >= MAX_TABS_PER_BINDING
+        {
+            return false;
+        }
+        let target = peer.target.clone();
+        let old = peers.insert(key, peer);
+        drop(peers);
+        if let Some(old) = old {
+            old.stop(
+                if old.target == target {
+                    "reconnected"
+                } else {
+                    "replaced"
+                },
+                None,
+            );
+        }
+        true
+    }
+    /// Is `peer` (this exact activation) the registered one for its key?
+    fn is_registered(&self, peer: &Peer) -> bool {
+        self.peers
             .lock()
             .unwrap()
-            .insert(peer.binding.id.clone(), peer)
-        {
-            old.stop("replaced", None);
-        }
+            .get(&peer.key())
+            .is_some_and(|p| std::ptr::eq(Arc::as_ptr(p), peer))
     }
     /// Ends this activation (if it is still the registered one) and answers a
-    /// pending batch with the reason.
+    /// pending batch with the reason. A lost connection stays resumable for
+    /// [`RESUME_WINDOW`].
     fn end(&self, peer: &Peer, code: &str, reason: Option<&str>) {
+        let key = peer.key();
         let mut peers = self.peers.lock().unwrap();
         if peers
-            .get(&peer.binding.id)
-            .is_some_and(|p| p.target == peer.target)
+            .get(&key)
+            .is_some_and(|p| std::ptr::eq(Arc::as_ptr(p), peer))
         {
-            peers.remove(&peer.binding.id);
+            peers.remove(&key);
+            if code == "disconnected" && peer.tab.is_some() {
+                let mut resumable = self.resumable.lock().unwrap();
+                resumable.retain(|_, r| r.at.elapsed() < RESUME_WINDOW);
+                if resumable.len() < 256 {
+                    resumable.insert(
+                        key,
+                        Resumable {
+                            lease_id: peer.lease_id.clone(),
+                            target: peer.target.clone(),
+                            lease_until: *peer.lease_until.lock().unwrap(),
+                            current_origin: peer.current_origin.lock().unwrap().clone(),
+                            opener: peer.opener.clone(),
+                            at: tokio::time::Instant::now(),
+                        },
+                    );
+                }
+            }
         }
         drop(peers);
         peer.stop(code, reason);
+    }
+    /// The state a re-authenticating tab takes over: from its still-registered
+    /// activation (the server has not noticed the drop yet) or from a recently
+    /// lost one, when binding, tab key and lease id all match.
+    fn resume(&self, key: &PeerKey, lease_id: &str) -> Option<Resumable> {
+        if let Some(live) = self
+            .peers
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|p| p.lease_id == lease_id)
+        {
+            return Some(Resumable {
+                lease_id: live.lease_id.clone(),
+                target: live.target.clone(),
+                lease_until: *live.lease_until.lock().unwrap(),
+                current_origin: live.current_origin.lock().unwrap().clone(),
+                opener: live.opener.clone(),
+                at: tokio::time::Instant::now(),
+            });
+        }
+        let mut resumable = self.resumable.lock().unwrap();
+        resumable.retain(|_, r| r.at.elapsed() < RESUME_WINDOW);
+        if resumable.get(key).is_some_and(|r| r.lease_id == lease_id) {
+            return resumable.remove(key);
+        }
+        None
+    }
+    /// A live target of the same binding (the opener of a popup tab).
+    fn live_target(&self, binding: &str, target: &str) -> bool {
+        self.peers
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| p.binding.id == binding && p.target == target)
     }
     fn for_session(&self, session: &str) -> Vec<Arc<Peer>> {
         self.peers
@@ -211,13 +332,7 @@ async fn current(state: &AppState, peer: &Peer) -> Result<bool, AppError> {
         && binding.origin == peer.binding.origin
         && binding.session == peer.binding.session
         && super::binding_is_current(state, &binding).await?
-        && state
-            .browser_control
-            .peers
-            .lock()
-            .unwrap()
-            .get(&binding.id)
-            .is_some_and(|p| p.target == peer.target))
+        && state.browser_control.is_registered(peer))
 }
 
 pub async fn list(state: &AppState, session: &str) -> Result<Value, AppError> {
@@ -226,7 +341,8 @@ pub async fn list(state: &AppState, session: &str) -> Result<Value, AppError> {
         if current(state, &peer).await? {
             targets.push(
                 json!({"target":peer.target,"binding_id":peer.binding.id,"lease_id":peer.lease_id,
-                "origin":peer.binding.origin,"url":peer.url,"title":peer.title,
+                "origin":peer.binding.origin,"url":*peer.url.lock().unwrap(),"title":peer.title,
+                "tab":peer.tab,"opener":peer.opener,
                 "lease_expires_at":peer.lease_expires_at(),"scope":peer.binding.scope,
                 "current_origin":*peer.current_origin.lock().unwrap(),
                 "expires_at":peer.binding.expires_at.map(|s| s * 1000)}),
@@ -563,6 +679,20 @@ struct AuthFrame {
     url: String,
     #[serde(default)]
     title: String,
+    /// The extension's key for this tab (0.5.1+): several tabs of one
+    /// binding, each its own activation. Absent: one activation per binding.
+    #[serde(default)]
+    tab: Option<String>,
+    /// The target of the controlled tab that opened this one (a popup).
+    #[serde(default)]
+    opener: Option<String>,
+}
+fn valid_tab_key(tab: &str) -> bool {
+    !tab.is_empty()
+        && tab.len() <= 64
+        && tab
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 pub fn router_for(state: AppState) -> Router {
     Router::new()
@@ -610,6 +740,8 @@ async fn serve(mut socket: WebSocket, state: AppState, allowed: bool, host: Opti
         || auth.lease_id.len() > 128
         || auth.title.len() > 1000
         || auth.url.len() > 8192
+        || auth.tab.as_deref().is_some_and(|t| !valid_tab_key(t))
+        || auth.opener.as_deref().is_some_and(|o| o.is_empty() || o.len() > 128)
     {
         let _ = socket.close().await;
         return;
@@ -639,7 +771,18 @@ async fn serve(mut socket: WebSocket, state: AppState, allowed: bool, host: Opti
         return;
     }
     let (tx, mut outgoing) = mpsc::channel(8);
-    let peer = Arc::new(Peer::new(
+    let key: PeerKey = (binding.id.clone(), auth.tab.clone());
+    // Only extensions that send a tab key (0.5.1+) reconnect; older ones keep
+    // today's behaviour exactly (a new activation replaces the old one).
+    let resumed = key
+        .1
+        .is_some()
+        .then(|| state.browser_control.resume(&key, &auth.lease_id))
+        .flatten();
+    let opener = auth
+        .opener
+        .filter(|o| state.browser_control.live_target(&binding.id, o));
+    let mut peer = Peer::new(
         binding,
         auth.lease_id,
         auth.url,
@@ -647,10 +790,45 @@ async fn serve(mut socket: WebSocket, state: AppState, allowed: bool, host: Opti
         tx,
         state.browser_control.lease(),
         self_hosts,
-    ));
-    state.browser_control.register(peer.clone());
+    );
+    peer.tab = auth.tab;
+    peer.opener = opener;
+    // The new origin (if the tab moved while disconnected) is audited below.
+    let arrived = peer.current_origin.lock().unwrap().clone();
+    if let Some(r) = &resumed {
+        peer.target = r.target.clone();
+        *peer.lease_until.get_mut().unwrap() = r.lease_until;
+        *peer.current_origin.get_mut().unwrap() = r.current_origin.clone();
+        peer.opener = peer.opener.take().or_else(|| r.opener.clone());
+    }
+    let peer = Arc::new(peer);
+    if !state.browser_control.register(peer.clone()) {
+        let _ = socket
+            .send(Message::Text(
+                json!({"type":"stop","reason":"too_many_tabs"}).to_string().into(),
+            ))
+            .await;
+        let _ = socket.close().await;
+        return;
+    }
+    if resumed.is_some() && peer.binding.all_sites() {
+        if let Err((code, detail, _)) = observe_navigation(&state, &peer, Some(&arrived)).await {
+            let _ = socket
+                .send(Message::Text(
+                    json!({"type":"stop","reason":code}).to_string().into(),
+                ))
+                .await;
+            state.browser_control.end(&peer, &code, detail.as_deref());
+            let _ = socket.close().await;
+            return;
+        }
+    }
     let mut ready = json!({"type":"ready","lease_id":peer.lease_id,"connection_id":peer.target,
-        "lease_expires_at":peer.lease_expires_at(),"scope":peer.binding.scope});
+        "lease_expires_at":peer.lease_expires_at(),"scope":peer.binding.scope,
+        "resumed":resumed.is_some()});
+    if let Some(tab) = &peer.tab {
+        ready["tab"] = json!(tab);
+    }
     if peer.binding.all_sites() {
         ready["expires_at"] = json!(peer.binding.expires_at.map(|s| s * 1000));
         ready["blocked_sites"] = json!(sites::BLOCKED_SITES);
@@ -709,7 +887,15 @@ async fn serve(mut socket: WebSocket, state: AppState, allowed: bool, host: Opti
                         }
                         if value["type"] == "navigated" {
                             match observe_navigation(&state, &peer, value["origin"].as_str()).await {
-                                Ok(()) => continue,
+                                Ok(()) => {
+                                    // The page URL (0.5.1+) for the agent's tab list.
+                                    if let Some(url) = value["url"].as_str().filter(|u| u.len() <= 8192) {
+                                        if super::payload::origin(url).ok().as_deref() == value["origin"].as_str() {
+                                            *peer.url.lock().unwrap() = url.to_owned();
+                                        }
+                                    }
+                                    continue
+                                }
                                 Err(end) => break end,
                             }
                         }
@@ -733,7 +919,8 @@ async fn serve(mut socket: WebSocket, state: AppState, allowed: bool, host: Opti
             }
             _ = tick.tick() => {
                 if last_seen.elapsed() > Duration::from_secs(60) {
-                    break ("disconnected".into(), Some("no heartbeat from the browser for 60 s".into()), true);
+                    // No stop frame: the extension reconnects to the same target.
+                    break ("disconnected".into(), Some("no heartbeat from the browser for 60 s".into()), false);
                 }
                 if peer.lease_expired() { break ("lease_expired".into(), None, true) }
                 if let Err(end) = authorized(&state, &peer, &mut failing_since).await { break end }
@@ -957,7 +1144,7 @@ pub(crate) async fn connect_test(state: &AppState, binding_id: &str) -> String {
         Vec::new(),
     ));
     let target = peer.target.clone();
-    state.browser_control.register(peer);
+    assert!(state.browser_control.register(peer));
     target
 }
 
@@ -1950,5 +2137,191 @@ namespace['main']()
     }
     async fn socket_for(h: &Harness) -> Client {
         socket(h, EXTENSION).await
+    }
+
+    fn auth_tab(tab: &str, lease: &str, opener: Option<&str>) -> Value {
+        let mut frame = auth(TOKEN);
+        frame["tab"] = json!(tab);
+        frame["lease_id"] = json!(lease);
+        if let Some(opener) = opener {
+            frame["opener"] = json!(opener);
+        }
+        frame
+    }
+    async fn connected_tab(h: &Harness, frame: Value) -> (Client, Value) {
+        let mut socket = socket(h, EXTENSION).await;
+        send(&mut socket, frame).await;
+        let ready = next(&mut socket).await;
+        (socket, ready)
+    }
+    async fn wait_disconnected(h: &Harness, target: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while list(&h.state, "agent").await.unwrap()["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["target"] == target)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn several_tabs_of_one_binding_stay_connected_with_their_opener() {
+        let h = harness().await;
+        let (mut main, ready) = connected_tab(&h, auth_tab("tab-1", "lease-1", None)).await;
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["tab"], "tab-1");
+        assert_eq!(ready["resumed"], false);
+        let opener = ready["connection_id"].as_str().unwrap().to_owned();
+        let (mut popup, ready) =
+            connected_tab(&h, auth_tab("tab-2", "lease-2", Some(&opener))).await;
+        let popup_target = ready["connection_id"].as_str().unwrap().to_owned();
+        assert_ne!(opener, popup_target);
+        // An opener that is not a live target of this binding is dropped.
+        let (_other, ready) = connected_tab(&h, auth_tab("tab-3", "lease-3", Some("bct_unknown"))).await;
+        let third = ready["connection_id"].as_str().unwrap().to_owned();
+        let listed = list(&h.state, "agent").await.unwrap();
+        let targets = listed["targets"].as_array().unwrap();
+        assert_eq!(targets.len(), 3, "{listed}");
+        let find = |t: &str| targets.iter().find(|v| v["target"] == t).unwrap().clone();
+        assert_eq!(find(&popup_target)["opener"], opener);
+        assert_eq!(find(&popup_target)["tab"], "tab-2");
+        assert_eq!(find(&opener)["opener"], Value::Null);
+        assert_eq!(find(&third)["opener"], Value::Null);
+        // Each target routes its own batches.
+        for (socket, target) in [(&mut main, opener.clone()), (&mut popup, popup_target.clone())] {
+            let state = h.state.clone();
+            let task = tokio::spawn(async move {
+                actions(&state, "agent", &json!({"target":target,"steps":[{"action":"snapshot"}]})).await.unwrap()
+            });
+            reply_ok(socket).await;
+            assert_eq!(task.await.unwrap()["ok"], true);
+        }
+        // Closing the popup ends only that tab.
+        send(&mut popup, json!({"type":"stop","reason":"The tab closed"})).await;
+        wait_disconnected(&h, &popup_target).await;
+        assert_eq!(list(&h.state, "agent").await.unwrap()["targets"].as_array().unwrap().len(), 2);
+        // An old extension (no tab key) still has one activation per binding,
+        // separate from the keyed tabs.
+        let (_old, legacy) = connected(&h).await;
+        assert_eq!(list(&h.state, "agent").await.unwrap()["targets"].as_array().unwrap().len(), 3);
+        let (_old2, legacy2) = connected(&h).await;
+        assert_ne!(legacy, legacy2);
+        // Revoking the binding ends every tab.
+        h.state.browser_control.revoke("bb_control");
+        assert_eq!(next(&mut main).await, json!({"type":"stop","reason":"revoked"}));
+        assert!(!h.state.browser_control.connected("bb_control"));
+    }
+
+    #[tokio::test]
+    async fn live_tabs_per_binding_are_capped() {
+        let h = harness().await;
+        let mut sockets = Vec::new();
+        for i in 0..MAX_TABS_PER_BINDING {
+            let (socket, ready) = connected_tab(&h, auth_tab(&format!("tab-{i}"), &format!("lease-{i}"), None)).await;
+            assert_eq!(ready["type"], "ready");
+            sockets.push(socket);
+        }
+        let (mut over, refused) = connected_tab(&h, auth_tab("tab-over", "lease-over", None)).await;
+        assert_eq!(refused, json!({"type":"stop","reason":"too_many_tabs"}));
+        assert!(closed_without_ready(&mut over).await);
+        // The same key may still replace its own activation.
+        let (_again, ready) = connected_tab(&h, auth_tab("tab-0", "lease-new", None)).await;
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(next(&mut sockets[0]).await, json!({"type":"stop","reason":"replaced"}));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_tab_reconnects_to_the_same_target_with_its_lease_only() {
+        let h = harness().await;
+        let (socket, ready) = connected_tab(&h, auth_tab("tab-1", "lease-1", None)).await;
+        let target = ready["connection_id"].as_str().unwrap().to_owned();
+        let lease = ready["lease_expires_at"].as_u64().unwrap();
+        // A batch in flight when the connection drops answers with a
+        // retryable error, never a replay.
+        let state = h.state.clone();
+        let t = target.clone();
+        let task = tokio::spawn(async move {
+            actions(&state, "agent", &json!({"target":t,"steps":[{"action":"click"}]})).await.unwrap()
+        });
+        let mut socket = socket;
+        let _command = next(&mut socket).await;
+        drop(socket);
+        let result = task.await.unwrap();
+        assert_eq!(result["error"]["code"], "disconnected", "{result}");
+        assert!(result["error"]["message"].as_str().unwrap().contains("reconnects"));
+        wait_disconnected(&h, &target).await;
+        // Same binding, tab and lease: same target, lease not renewed by it.
+        let (mut back, ready) = connected_tab(&h, auth_tab("tab-1", "lease-1", None)).await;
+        assert_eq!(ready["connection_id"], target);
+        assert_eq!(ready["resumed"], true);
+        assert!(ready["lease_expires_at"].as_u64().unwrap() <= lease + 1000);
+        let state = h.state.clone();
+        let t = target.clone();
+        let task = tokio::spawn(async move {
+            actions(&state, "agent", &json!({"target":t,"steps":[{"action":"snapshot"}]})).await.unwrap()
+        });
+        reply_ok(&mut back).await;
+        assert_eq!(task.await.unwrap()["ok"], true);
+        // The server has not noticed a drop yet: the same lease takes over
+        // the live activation and keeps the target; the old one is told.
+        let (_second, ready) = connected_tab(&h, auth_tab("tab-1", "lease-1", None)).await;
+        assert_eq!(ready["connection_id"], target);
+        assert_eq!(next(&mut back).await, json!({"type":"stop","reason":"reconnected"}));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(list(&h.state, "agent").await.unwrap()["targets"][0]["target"], target);
+        // Another lease id on the same tab key is a new activation.
+        let (_third, ready) = connected_tab(&h, auth_tab("tab-1", "lease-other", None)).await;
+        assert_ne!(ready["connection_id"], target);
+        assert_eq!(ready["resumed"], false);
+        // A revoked binding is not resumable.
+        let (fourth, ready) = connected_tab(&h, auth_tab("tab-9", "lease-9", None)).await;
+        let gone = ready["connection_id"].as_str().unwrap().to_owned();
+        drop(fourth);
+        wait_disconnected(&h, &gone).await;
+        h.state.browser_control.revoke("bb_control");
+        assert!(h.state.browser_control.resumable.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_all_sites_tab_that_moved_while_disconnected_is_audited_on_resume() {
+        let h = harness().await;
+        all_sites_binding(&h, super::super::now() + 3600).await;
+        let mut frame = auth_all();
+        frame["tab"] = json!("tab-1");
+        let (socket, ready) = connected_tab(&h, frame.clone()).await;
+        let target = ready["connection_id"].as_str().unwrap().to_owned();
+        drop(socket);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while h.state.browser_control.connected("bb_all") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        frame["url"] = json!("https://other.test/after");
+        let (_back, ready) = connected_tab(&h, frame.clone()).await;
+        assert_eq!(ready["connection_id"], target);
+        let audit = navigations(&h).await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["to"], "https://other.test");
+        let listed = list(&h.state, "agent").await.unwrap();
+        assert_eq!(listed["targets"][0]["current_origin"], "https://other.test");
+    }
+
+    #[tokio::test]
+    async fn invalid_tab_keys_are_refused() {
+        let h = harness().await;
+        for tab in [json!(""), json!("a b"), json!("x".repeat(65)), json!(5)] {
+            let mut frame = auth(TOKEN);
+            frame["tab"] = tab;
+            let mut socket = socket(&h, EXTENSION).await;
+            send(&mut socket, frame).await;
+            assert!(closed_without_ready(&mut socket).await);
+        }
     }
 }
