@@ -281,7 +281,7 @@ LIST_TABS_TOOL = {
 
 CONNECTED_TABS_TOOL = {
     "name": "browser_connected_tabs",
-    "description": "List this agent's human-enabled Chrome extension tabs. Use the returned target for browser_actions.",
+    "description": "List this agent's human-enabled Chrome extension tabs. Use the returned target for browser_actions. A popup or new tab opened by a controlled tab (e.g. a login window) is listed as its own target with `opener` set to the opening tab's target; a tab whose connection dropped reconnects under the same target.",
     "inputSchema": {"type": "object", "properties": {}},
 }
 ACTIONS_TOOL = {

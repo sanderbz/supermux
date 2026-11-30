@@ -111,7 +111,7 @@ test('without an originating tab the confirmation only connects the website',asy
  assert.equal(calls.at(-1).allow_control,undefined);
  dom.window.close();
 });
-test('All websites needs the red confirmation step before an All websites pairing is requested',async()=>{
+test('All websites requests its code in one click, with a plain line naming scope and expiry',async()=>{
  const dom=new JSDOM(html,{url:'https://extension.test/options.html?site=https%3A%2F%2Fsite.example',runScripts:'outside-only'});
  const w=dom.window,calls=[],$=id=>w.document.getElementById(id);let generation=0;
  w.endpointOrigin=endpointOrigin;w.permissionFor=permissionFor;
@@ -125,37 +125,38 @@ test('All websites needs the red confirmation step before an All websites pairin
  w.eval(script);await settle();
  const starts=()=>calls.filter(c=>c.type==='pair.start');
  assert.equal(starts().length,1);assert.equal(starts()[0].scope,undefined,'This website is the default');
- assert.equal($('scope-site').getAttribute('aria-pressed'),'true');assert.equal($('all-sites-warning').hidden,true);
- // Choosing All websites only shows the red warning; nothing is sent.
+ assert.equal($('scope-site').getAttribute('aria-pressed'),'true');
+ assert.equal($('all-sites-warning'),null,'no red warning step');
  $('scope-all').click();await settle();
- assert.equal($('all-sites-warning').hidden,false);assert.equal($('code-step').hidden,true);
- assert.match($('all-sites-warning').textContent,/any website.*logged-in accounts.*24 hours.*except blocked sites/s);
- assert.equal(starts().length,1);
- // Backing out keeps this website only.
- $('cancel-all').click();await settle();
- assert.equal($('all-sites-warning').hidden,true);assert.equal(starts().length,1);assert.equal($('code').textContent,'1234');
- // The second, explicit click sends the All websites request.
- $('scope-all').click();await settle();$('confirm-all').click();await settle();
  assert.equal(starts().length,2);assert.equal(starts()[1].scope,'all');
- assert.equal($('code').textContent,'9999');assert.match($('code-scope').textContent,/All websites/);
+ assert.equal($('code').textContent,'9999');assert.equal($('code-step').hidden,false);
+ assert.match($('code-scope').textContent,/^All websites for 24 hours, except blocked sites/);
  assert.equal($('scope-all').getAttribute('aria-pressed'),'true');
- // The red button does nothing unless the warning is showing.
- $('confirm-all').click();await settle();assert.equal(starts().length,2);
+ $('scope-all').click();await settle();assert.equal(starts().length,2,'choosing it again requests nothing new');
  // Back to This website requests a single-website code again.
  $('scope-site').click();await settle();assert.equal(starts().length,3);assert.equal(starts()[2].scope,undefined);
+ assert.equal($('code-scope').textContent,'');
  dom.window.close();
 });
-test('an All websites proposal is shown in red with its expiry before the consent click',async()=>{
- const dom=new JSDOM(html,{url:'https://extension.test/options.html?site=https%3A%2F%2Fsite.example',runScripts:'outside-only'});
- const w=dom.window,$=id=>w.document.getElementById(id);
- w.endpointOrigin=endpointOrigin;w.permissionFor=permissionFor;
- w.chrome={permissions:{contains:async()=>true},runtime:{sendMessage:async m=>{
-  if(m.type==='connection.get')return {ok:true,data:{origin:'https://server.example',pending:{id:'p',code:'1',scope:'all',candidate:{id:'b',origin:'https://site.example',session:'agent',scope:'all',expires_at:Math.floor(Date.now()/1000)+86400}},control_tab:true}};
-  return {ok:true,data:{}};
- }}};
- w.eval(script);await settle();
- assert.equal($('confirmation').hidden,false);assert.equal($('confirm-scope').hidden,false);
- assert.match($('confirm-scope').textContent,/All websites · until/);
- assert.equal($('confirm').textContent,'Connect and allow control on all websites');assert.ok($('confirm').classList.contains('danger-button'));
- dom.window.close();
+test('a claimed All websites code connects and starts control without another click',async()=>{
+ for(const control_tab of [true,false]){
+  const dom=new JSDOM(html,{url:'https://extension.test/options.html?site=https%3A%2F%2Fsite.example&from=nonce-1',runScripts:'outside-only'});
+  const w=dom.window,$=id=>w.document.getElementById(id),calls=[],expires=Math.floor(Date.now()/1000)+86400;
+  w.endpointOrigin=endpointOrigin;w.permissionFor=permissionFor;
+  w.chrome={permissions:{contains:async()=>true},runtime:{sendMessage:async m=>{
+   calls.push(m);
+   if(m.type==='connection.get')return {ok:true,data:{origin:'https://server.example',pending:{id:'p',code:'1',scope:'all'}}};
+   if(m.type==='pair.poll')return {ok:true,data:{status:'awaiting-confirmation',id:'p',server_origin:'https://server.example',control_tab,binding:{id:'b',origin:'https://site.example',session:'agent',session_label:'Release agent',scope:'all',expires_at:expires}}};
+   if(m.type==='pair.confirm')return {ok:true,data:{origin:'https://server.example',paired:true,session:'agent',session_label:'Release agent',scope:'all',expires_at:expires,...(m.allow_control?{control:{state:'active'}}:{})}};
+   return {ok:true,data:{}};
+  }}};
+  w.eval(script);await settle();await settle();
+  const confirms=calls.filter(c=>c.type==='pair.confirm');
+  assert.equal(confirms.length,1,'confirmed automatically');
+  assert.deepEqual(JSON.parse(JSON.stringify(confirms[0])),{type:'pair.confirm',site:'https://site.example',from:'nonce-1',id:'p',binding_id:'b',server_origin:'https://server.example',...(control_tab?{allow_control:true}:{})});
+  assert.equal($('confirmation').hidden,true,'no consent screen');
+  assert.equal($('connected').hidden,false);
+  if(control_tab)assert.match($('connected-site').textContent,/now controls the tab you started from and may use other websites until/);
+  dom.window.close();
+ }
 });

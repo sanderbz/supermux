@@ -44,6 +44,25 @@ async function allowControl(from,site){
   return {state:state.state};
  }catch(e){return {state:'idle',message:`Connected, but control did not start: ${e.message||'Browser control failed.'} Click the Supermux icon and choose Allow control to try again.`};}
 }
+// One click in the toolbar popup: the owner's pairing for this tab (one
+// website, or an active or expired All websites one) becomes an All websites
+// pairing for the same agent for 24 hours, without a new code, and control
+// starts on this tab. The server checks that the owner made the pairing.
+async function allSites(tab){
+ const site=await controls.bindingSite(tab.id),c=await config(),b=site&&c?.bindings?.[site];
+ if(!b?.id||!b.token)throw new Error('Connect this website to an agent first.');
+ let renewed;
+ try{renewed=await api(c.origin,`/api/browser/bindings/${encodeURIComponent(b.id)}/all-sites`,b.token,{});}
+ catch(e){if([404,405].includes(e.status))throw new Error('This Supermux server cannot switch to All websites from here yet. Update Supermux, or pair again with an All websites code.');throw e;}
+ if(renewed?.scope!=='all'||!Number.isFinite(renewed.expires_at)||renewed.expires_at*1000<=Date.now()||renewed.origin!==site||renewed.session!==b.session||typeof renewed.id!=='string'||typeof renewed.token!=='string'||renewed.token.length<32)throw new Error('The server returned an unexpected All websites pairing.');
+ await mutateConnection(latest=>{
+  if(latest?.origin!==c.origin||(latest?.epoch||'')!==(c.epoch||'')||latest.bindings?.[site]?.id!==b.id)throw new Error('The connection changed. Try again.');
+  return {...latest,bindings:{...latest.bindings,[site]:renewed}};
+ });
+ const current=await chrome.tabs.get(tab.id);
+ if(!regularPage(current.url))return controls.status(tab.id);
+ return controls.handle('control.start',current,{frameId:0,url:current.url},site);
+}
 async function openSettings(tab){await chrome.tabs.create({url:chrome.runtime.getURL('options.html')+'?site='+encodeURIComponent(new URL(tab.url).origin)+'&from='+encodeURIComponent(await rememberPairingTab(tab))});}
 async function api(origin,path,token,body){
  const granted=await chrome.permissions.contains({origins:[permissionFor(origin)]});
@@ -210,6 +229,7 @@ async function handle(message,sender){
   }
   if(!regularPage(tab.url))throw new Error('Open a regular website to use Supermux.');
   if(type==='popup.start')return controls.handle('control.start',tab,{frameId:0,url:tab.url});
+  if(type==='popup.allSites')return allSites(tab);
   if(type==='popup.annotate'){await activate(tab);return true;}
   if(type==='popup.settings'){await openSettings(tab);return true;}
   throw new Error('Unknown extension action.');

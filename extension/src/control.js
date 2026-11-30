@@ -11,7 +11,7 @@ async function request(type){
   if(!reply?.ok)throw Object.assign(new Error(reply?.error||'Supermux is unavailable. Reload the extension.'),{code:reply?.code});
   return reply.data;
 }
-const on=()=>['starting','active'].includes(state?.state);
+const on=()=>['starting','active','reconnecting'].includes(state?.state);
 function render(){
   const active=on()||state?.state==='stopping',all=state?.scope==='all',paired=!!state?.paired;
   $('agent').textContent=!state?'Loading…':state.supported===false?'Browser control unavailable':paired?state.session_label||state.session||'Your agent':'No agent connected';
@@ -20,13 +20,16 @@ function render(){
   $('scope').textContent=all?`All websites${state?.expires_at?` · until ${until(state.expires_at)}`:''}`:'This website';
   const elsewhere=!!state?.current_site&&(all||state.current_site!==state.site);
   const where=elsewhere?` on ${state.current_site.replace(/^https?:\/\//,'')}`:'';
-  $('state').textContent=!state?'':state.supported===false?'Browser control requires Chrome 125 or newer.':state.state==='starting'?'Starting control…':state.state==='stopping'?'Stopping…':state.state==='active'?`Controlling this tab${where}${!all&&state.lease_expires_at?` · until ${clock(state.lease_expires_at)}`:''}`:!state.regular?'Open a regular website to use Supermux.':paired?'Not controlling this tab':'This website is not connected to a Supermux agent.';
+  $('state').textContent=!state?'':state.supported===false?'Browser control requires Chrome 125 or newer.':state.state==='starting'?'Starting control…':state.state==='stopping'?'Stopping…':state.state==='reconnecting'?'Reconnecting to Supermux…':state.state==='active'?`Controlling this ${state.popup?'popup':'tab'}${where}${!all&&state.lease_expires_at?` · until ${clock(state.lease_expires_at)}`:''}`:!state.regular?'Open a regular website to use Supermux.':paired?'Not controlling this tab':'This website is not connected to a Supermux agent.';
   $('state').classList.toggle('on',state?.state==='active');$('state').classList.toggle('all',all);
   const notice=message||(!active&&state?.error)||'';$('message').hidden=!notice;$('message').textContent=notice;
   const control=$('control');control.hidden=!state||state.supported===false||!active&&(!paired||!state.regular);
   control.dataset.action=active?'stop':'allow';control.textContent=active?'Stop':'Allow control';control.classList.toggle('stop',active);
   // Stop stays available while control is still starting.
   control.disabled=state?.state==='stopping'||busy&&!active;
+  // One click: the owner's pairing becomes All websites for 24 hours (no code).
+  const allSites=$('all-sites');allSites.hidden=!state||state.supported===false||!paired||!state.regular||state.owner_paired===false||state.state==='stopping';
+  allSites.disabled=busy;allSites.textContent=all?'Renew All websites · 24 h':'All websites · 24 h';
   $('annotate').hidden=!state?.regular;$('settings').hidden=!state?.regular;
   $('settings').textContent=paired?'Change agent / settings':'Connect this website';
   $('hint').hidden=!active;
@@ -42,7 +45,7 @@ async function act(type,close){
   const stopping=type==='popup.stop';
   if(busy&&!stopping)return;
   if(!stopping)busy=true;
-  message='';if(type==='popup.start')state={...state,state:'starting'};render();
+  message='';if(type==='popup.start'||type==='popup.allSites')state={...state,state:'starting'};render();
   try{
     const result=await request(type);
     if(close){window.close();return;}
@@ -52,6 +55,7 @@ async function act(type,close){
   await refresh();
 }
 $('control').addEventListener('click',()=>void act($('control').dataset.action==='stop'?'popup.stop':'popup.start'));
+$('all-sites').addEventListener('click',()=>void act('popup.allSites'));
 $('annotate').addEventListener('click',()=>void act('popup.annotate',true));
 $('settings').addEventListener('click',()=>void act('popup.settings',true));
 chrome.runtime.onMessage.addListener((m,sender)=>{

@@ -50,6 +50,34 @@ for (const phone of [false, true]) {
         hasTouch: phone,
         isMobile: phone,
       })
+      test('an All websites code pairs in one click with a plain status line', async ({ page }) => {
+        const claims: unknown[] = []
+        const expires = Math.floor(Date.now() / 1000) + 86_400
+        await page.route('**/api/sessions/*/browser-*', async (route) => {
+          if (route.request().method() !== 'POST')
+            return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, data: [] }) })
+          const body = route.request().postDataJSON()
+          claims.push(body)
+          await route.fulfill({
+            contentType: 'application/json',
+            body: JSON.stringify({
+              ok: true,
+              data: body.scope === 'all'
+                ? { id: 'all', origin: 'https://start.example', session: 'first-agent', scope: 'all', expires_at: expires }
+                : { approval_required: 'all', origin: 'https://start.example', ttl_secs: 86_400 },
+            }),
+          })
+        })
+        await page.goto(url + '/dev/chat-live?mock&grok=1&pairing')
+        const card = page.getByTestId('browser-feedback-card')
+        await page.getByTestId('browser-pair-code').fill('4242')
+        await card.getByRole('button', { name: 'Pair', exact: true }).click()
+        await expect(card.getByTestId('browser-all-sites-paired')).toContainText('Control starts in the extension automatically.')
+        await expect(card.getByTestId('browser-all-sites-badge')).toContainText('All websites · until')
+        await expect(card.getByTestId('browser-all-sites-approval')).toHaveCount(0)
+        await expect(card.getByRole('alert')).toHaveCount(0)
+        expect(claims).toEqual([{ code: '4242' }, { code: '4242', scope: 'all' }])
+      })
       test('same installation across companies; code pairs current website to selected agent; errors stay actionable', async ({
         page,
       }) => {

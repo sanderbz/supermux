@@ -8,11 +8,10 @@ async function request(type,extra={}){const r=await chrome.runtime.sendMessage({
 const status=message=>$('status').textContent=message;
 const agentLabel=c=>c.session_label&&c.session_label!==c.session?`${c.session_label} (${c.session})`:c.session;
 const until=seconds=>new Date(seconds*1000).toLocaleString([],{weekday:'short',hour:'2-digit',minute:'2-digit'});
-// "This website" is the default. "All websites" first shows the red warning;
-// only its own button sends an All websites pairing request.
-function showScope(choice,warning=false){
- $('scope-site').setAttribute('aria-pressed',String(choice==='origin'&&!warning));$('scope-all').setAttribute('aria-pressed',String(choice==='all'||warning));
- $('all-sites-warning').hidden=!warning;$('code-step').hidden=warning;
+// "This website" is the default. Choosing "All websites" requests its code at
+// once; only the Supermux owner can claim it.
+function showScope(choice){
+ $('scope-site').setAttribute('aria-pressed',String(choice==='origin'));$('scope-all').setAttribute('aria-pressed',String(choice==='all'));
 }
 function connected(c){
  clearTimeout(timer);confirmation=null;$('confirmation').hidden=true;$('pairing').hidden=true;$('connect').hidden=true;$('connected').hidden=false;
@@ -23,7 +22,11 @@ function connected(c){
  else if(c.control?.message)status(c.control.message);
 }
 function proposed(p){
- clearTimeout(timer);confirmation=p;$('pairing').hidden=true;$('connect').hidden=true;$('connected').hidden=true;$('confirmation').hidden=false;
+ clearTimeout(timer);confirmation=p;
+ // All websites: the owner already chose it here and claimed the code in
+ // Supermux (the server refuses anyone else), so it connects and starts
+ // control on the tab pairing started from without another click.
+ if(p.binding.scope==='all'){$('pairing').hidden=true;$('connect').hidden=true;$('connected').hidden=true;$('confirmation').hidden=true;void confirm(!!p.control_tab);return;}$('pairing').hidden=true;$('connect').hidden=true;$('connected').hidden=true;$('confirmation').hidden=false;
  $('confirm-site').textContent=p.binding.origin;$('confirm-target').textContent=(p.binding.company_label?p.binding.company_label+' · ':'')+agentLabel(p.binding);status('');
  // One click confirms this exact agent and origin and allows control of the tab
  // pairing started from; the summary above stays the thing the user approves.
@@ -32,17 +35,10 @@ function proposed(p){
  $('confirm').textContent=control?'Connect and allow control':'Connect this website';
  $('confirm-control').hidden=!control;$('confirm-only').hidden=!control;
  $('confirm-control').textContent=control?`This agent can then read and act in the tab you started from on ${p.binding.origin}, until you press Stop. Chrome shows that Supermux is debugging that tab.`:'';
- const all=p.binding.scope==='all';
- $('confirm-scope').hidden=!all;$('confirm').classList.toggle('danger-button',all);
- if(all){
-  $('confirm-scope').textContent=`All websites${p.binding.expires_at?' · until '+until(p.binding.expires_at):''}. The agent can open and act on any website with your logged-in accounts, except blocked sites.`;
-  $('confirm-title').textContent=control?'Connect and allow control of all websites?':'Connect for all websites?';
-  if(control){$('confirm').textContent='Connect and allow control on all websites';$('confirm-control').textContent=`Control starts in the tab you started from on ${p.binding.origin} and may move to other websites, until you press Stop or it expires. Chrome shows that Supermux is debugging that tab.`;}
- }
 }
 function pairing(p){
  confirmation=null;scope=p.scope==='all'?'all':'origin';$('confirmation').hidden=true;$('connected').hidden=true;$('connect').hidden=true;$('pairing').hidden=false;showScope(scope);$('code').textContent=p.code;
- $('code-scope').textContent=scope==='all'?'All websites code. Only the Supermux owner can approve it, and control ends after at most 24 hours.':'';
+ $('code-scope').textContent=scope==='all'?'All websites for 24 hours, except blocked sites (accounts, payments, banks, government, password managers). Only the Supermux owner can claim this code; control starts here once it is claimed.':'';
  void poll(flow);
 }
 async function poll(version){
@@ -58,9 +54,7 @@ async function newCode(automatic=false){
  try{const p=await request('pair.start',scope==='all'?{scope:'all'}:{});if(version!==flow)return;pairing(p);}catch(e){if(version===flow){status(e.message);$('retry-pairing').hidden=false;$('connect').hidden=false;}}
 }
 $('scope-site').addEventListener('click',()=>{if(scope==='all'){scope='origin';void newCode();}else showScope('origin');});
-$('scope-all').addEventListener('click',()=>{if(scope!=='all')showScope(scope,true);});
-$('cancel-all').addEventListener('click',()=>showScope(scope));
-$('confirm-all').addEventListener('click',()=>{if($('all-sites-warning').hidden)return;scope='all';showScope('all');void newCode();});
+$('scope-all').addEventListener('click',()=>{if(scope!=='all'){scope='all';showScope('all');void newCode();}});
 $('connect').addEventListener('submit',async event=>{
  event.preventDefault();const version=++flow;clearTimeout(timer);status('');
  let origin;try{origin=endpointOrigin($('endpoint').value.trim());}catch(e){status(e.message);return;}
@@ -71,7 +65,7 @@ $('connect').addEventListener('submit',async event=>{
 });
 async function confirm(allowControl){
  if(!confirmation||$('confirm').disabled)return;
- const version=flow,p=confirmation;$('confirm').disabled=$('confirm-only').disabled=true;status(allowControl?'Connecting and starting control…':'');
+ const version=flow,p=confirmation;$('confirm').disabled=$('confirm-only').disabled=true;status(allowControl?'Connecting and starting control…':p.binding.scope==='all'?'Connecting…':'');
  try{const c=await request('pair.confirm',{id:p.id,binding_id:p.binding.id,server_origin:p.server_origin,...(allowControl?{allow_control:true}:{})});if(version===flow)connected(c);}catch(e){if(version===flow){status(e.message);$('retry-pairing').hidden=false;}}finally{$('confirm').disabled=$('confirm-only').disabled=false;}
 }
 $('confirm').addEventListener('click',()=>void confirm(!!confirmation?.control_tab));
