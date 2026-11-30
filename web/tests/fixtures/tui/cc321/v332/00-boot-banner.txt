@@ -1,0 +1,14 @@
+operator@supermux-host-00 work % source ~/.zprofile 2>/dev/null; source ~/.bash_
+profile 2>/dev/null; source ~/.profile 2>/dev/null; export EDITOR='/private/tmp/
+claude-501/ccv/d/bin/supermux-edit' VISUAL='/private/tmp/claude-501/ccv/d/bin/su
+permux-edit'; export PATH='/private/tmp/claude-501/ccv/d/bin':"$PATH":"$HOME/.lo
+cal/bin"; claude --name cc-auto
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work
+
+
+────────────────────────────────────────────────────────────────────── cc-auto ─
+❯  
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts
