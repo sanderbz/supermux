@@ -226,12 +226,14 @@ fn plan_task(argv: &[String], session: &str) -> Result<Call> {
 /// Those three are the whole of what the create handler requires; anything else
 /// it accepts (`done_action`, a step chain) goes through `--json`.
 ///
-/// `list`, `disable <id>` and `delete <id>` manage the session's own workflows.
-/// They match only at their exact arity, so a create whose title happens to be
-/// "list" (three or more arguments) stays a create.
+/// `list`, `disable <id>`, `enable <id>`, `delete <id>` and
+/// `edit <id> title|expr|prompt <value…>` manage the session's own workflows.
+/// The short ones match only at their exact arity, so a create whose title
+/// happens to be "list" (three or more arguments) stays a create; `edit` needs
+/// one of its three field names in the third place.
 fn plan_schedule(argv: &[String], session: &str) -> Result<Call> {
     const USAGE: &str =
-        "usage: supermux-schedule <title> <schedule_expr> <prompt…>   (e.g. supermux-schedule 'Deploy check' 'every weekday at 08:00' Check the 08:00 deploy)\n       supermux-schedule list | disable <id> | delete <id>";
+        "usage: supermux-schedule <title> <schedule_expr> <prompt…>   (e.g. supermux-schedule 'Deploy check' 'every weekday at 08:00' Check the 08:00 deploy)\n       supermux-schedule list | disable <id> | enable <id> | delete <id>\n       supermux-schedule edit <id> title|expr|prompt <new value…>";
     if let Some(body) = json_escape_hatch(argv, session)? {
         return Ok(Call { path: "/api/hook/schedule/create", body });
     }
@@ -246,6 +248,22 @@ fn plan_schedule(argv: &[String], session: &str) -> Result<Call> {
                 "/api/hook/workflow/delete"
             };
             return Ok(Call { path, body: json!({ "session": session, "id": argv[1] }) });
+        }
+        (Some("enable"), 2) => {
+            return Ok(Call {
+                path: "/api/hook/workflow/update",
+                body: json!({ "session": session, "id": argv[1], "enabled": true }),
+            });
+        }
+        (Some("edit"), n) if n >= 4 && matches!(argv[2].as_str(), "title" | "expr" | "prompt") => {
+            let field = match argv[2].as_str() {
+                "title" => "title",
+                "expr" => "schedule_expr",
+                _ => "prompt",
+            };
+            let mut body = json!({ "session": session, "id": argv[1] });
+            body[field] = json!(argv[3..].join(" "));
+            return Ok(Call { path: "/api/hook/workflow/update", body });
         }
         _ => {}
     }
@@ -759,6 +777,25 @@ mod tests {
             .unwrap();
         assert_eq!(call.path, "/api/hook/schedule/create");
         assert_eq!(call.body["title"], json!("list"));
+    }
+
+    #[test]
+    fn schedule_enable_and_edit_go_to_the_update_route() {
+        let call = plan("supermux-schedule", &args(&["enable", "WF-1"]), "acme-a").unwrap();
+        assert_eq!(call.path, "/api/hook/workflow/update");
+        assert_eq!(call.body, json!({ "session": "acme-a", "id": "WF-1", "enabled": true }));
+
+        for (field, key) in [("title", "title"), ("expr", "schedule_expr"), ("prompt", "prompt")] {
+            let call = plan("supermux-schedule", &args(&["edit", "WF-1", field, "daily", "at", "9am"]), "acme-a")
+                .unwrap();
+            assert_eq!(call.path, "/api/hook/workflow/update", "{field}");
+            assert_eq!(call.body, json!({ "session": "acme-a", "id": "WF-1", key: "daily at 9am" }), "{field}");
+        }
+
+        // Not one of the three fields: an ordinary create titled "edit".
+        let call = plan("supermux-schedule", &args(&["edit", "in 20m", "Check", "it"]), "acme-a").unwrap();
+        assert_eq!(call.path, "/api/hook/schedule/create");
+        assert_eq!(call.body["title"], json!("edit"));
     }
 
     #[test]

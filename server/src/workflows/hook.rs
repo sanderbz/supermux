@@ -129,6 +129,7 @@ pub fn router_for(state: AppState) -> Router {
         .route("/api/hook/workflow/list", post(list_handler))
         .route("/api/hook/workflow/disable", post(disable_handler))
         .route("/api/hook/workflow/delete", post(delete_handler))
+        .route("/api/hook/workflow/update", post(update_handler))
         .with_state(state)
 }
 
@@ -453,8 +454,7 @@ async fn created_by(state: &AppState, id: &str, session: &str) -> Result<bool, A
 }
 
 /// Load a workflow the authenticated session may act on: it must exist and
-/// target that session. Another session's workflow is a 401, as on the legacy
-/// done route.
+/// target that session. Another session's workflow is a 404, like an unknown id.
 async fn own_workflow(
     state: &AppState,
     session: &str,
@@ -469,8 +469,10 @@ async fn own_workflow(
     let wf = db::workflows::get(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("workflow '{id}'")))?;
+    // Another session's workflow answers exactly like an unknown id, so its
+    // existence never leaks to a session that may not touch it.
     if wf.session != session {
-        return Err(AppError::Unauthorized);
+        return Err(AppError::NotFound(format!("workflow '{id}'")));
     }
     Ok(wf)
 }
@@ -572,6 +574,163 @@ async fn delete_handler(
     Ok(Json(json!({
         "ok": true,
         "data": { "id": wf.id, "title": wf.title, "deleted": true },
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateBody {
+    session: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    schedule_expr: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+/// `POST /api/hook/workflow/update` — change a workflow of this session: its
+/// `title`, `schedule_expr`, single-step `prompt`, or `enabled`.
+///
+/// Same split as delete: switching OFF works on any workflow that targets the
+/// session (it is `disable`); everything else — editing, and switching back ON —
+/// only on one the session created itself, because the owner's own schedule is
+/// the owner's to change. The validation is the dashboard's: the expression
+/// grammar and `next_run`, the wrapper-markup rule, the step validator.
+async fn update_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    LenientJson(body): LenientJson<UpdateBody>,
+) -> Result<Json<Value>, AppError> {
+    let session = body.session.trim().to_string();
+    authenticate(&state, &headers, &session).await?;
+    let wf = own_workflow(&state, &session, &body.id).await?;
+
+    let title = body.title.as_deref().map(str::trim);
+    let expr = body.schedule_expr.as_deref().map(str::trim);
+    let prompt = body.prompt.as_deref();
+    if title.is_none() && expr.is_none() && prompt.is_none() && body.enabled.is_none() {
+        return Err(AppError::BadRequest(
+            "nothing to change — give at least one of 'title', 'schedule_expr', 'prompt' or 'enabled'".into(),
+        ));
+    }
+    let edits = title.is_some() || expr.is_some() || prompt.is_some() || body.enabled == Some(true);
+    if edits && !created_by(&state, &wf.id, &session).await? {
+        return Err(AppError::Forbidden(format!(
+            "workflow '{}' was not created by this session, so only the owner can change it — \
+             you can pause it with `supermux-schedule disable {}`",
+            wf.id, wf.id
+        )));
+    }
+    if let Some(t) = title {
+        if t.is_empty() {
+            return Err(AppError::BadRequest("'title' may not be empty".into()));
+        }
+        super::reject_wrapper_markup(&[("title", t)])?;
+    }
+    if expr == Some("") {
+        return Err(AppError::BadRequest(
+            "'schedule_expr' may not be empty — see /supermux-schedule for the grammar".into(),
+        ));
+    }
+
+    // Switching back on counts toward the same cap as a create.
+    let enabling = body.enabled == Some(true) && wf.enabled == 0;
+    if enabling {
+        let armed = db::workflows::count_armed_for_session(&state.pool, &session).await? as usize;
+        if armed >= super::MAX_WORKFLOWS_PER_SESSION {
+            return Err(AppError::TooManyRequests(super::cap_message(armed)));
+        }
+    }
+
+    // A new expression — or switching back on — gets a fresh `next_run`; the
+    // stored one is anchored to the fire before the pause.
+    let reparse = match expr {
+        Some(e) => Some(e.to_string()),
+        None if enabling => wf.schedule_expr.clone(),
+        None => None,
+    };
+    let (next_run, trigger_kind) = match reparse {
+        Some(e) => {
+            let parsed = super::parser::parse(&e, chrono::Utc::now())
+                .map_err(|err| AppError::BadRequest(err.to_string()))?;
+            (Some(Some(parsed.next_run)), Some(parsed.sched_type.to_string()))
+        }
+        None => (None, None),
+    };
+
+    // The prompt of a one-step workflow, through the same step validator.
+    if let Some(p) = prompt {
+        if p.trim().is_empty() {
+            return Err(AppError::BadRequest("'prompt' may not be empty".into()));
+        }
+        let steps = db::workflows::steps_for(&state.pool, &wf.id).await?;
+        let [step] = steps.as_slice() else {
+            return Err(AppError::BadRequest(format!(
+                "workflow '{}' has {} steps; only a one-step workflow's prompt can be changed here",
+                wf.id,
+                steps.len()
+            )));
+        };
+        let parse = |s: &str| serde_json::from_str::<Value>(s).ok().filter(|v| !v.is_null());
+        let input = StepBody {
+            title: step.title.clone(),
+            command: step.command.clone(),
+            prompt: p.to_string(),
+            files: parse(&step.files),
+            connectors: parse(&step.connectors),
+            timeout_secs: Some(step.timeout_secs),
+            on_complete: parse(&step.on_complete),
+        };
+        let validated = super::validate_steps(&state, &session, &[input]).await?;
+        db::workflows::replace_steps(&state.pool, &wf.id, &validated).await?;
+    }
+
+    let patch = db::workflows::WorkflowPatch {
+        title: title.map(str::to_string),
+        enabled: body.enabled,
+        trigger_kind,
+        schedule_expr: expr.map(str::to_string),
+        next_run,
+        on_complete: None,
+    };
+    db::workflows::patch(&state.pool, &wf.id, &patch).await?;
+    let changed: Vec<&str> = [
+        ("title", title.is_some()),
+        ("schedule_expr", expr.is_some()),
+        ("prompt", prompt.is_some()),
+        ("enabled", body.enabled.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.then_some(k))
+    .collect();
+    let _ = db::audit::log(
+        &state.pool,
+        &format!("agent:{session}"),
+        "workflow.update",
+        &wf.id,
+        json!({ "session": session, "title": wf.title, "changed": changed }),
+    )
+    .await;
+    let updated = db::workflows::get(&state.pool, &wf.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("workflow '{}'", wf.id)))?;
+    super::emit_workflows(&state, &updated, "updated");
+    let steps = db::workflows::steps_for(&state.pool, &wf.id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "data": {
+            "id": updated.id,
+            "title": updated.title,
+            "enabled": updated.enabled != 0,
+            "schedule_expr": updated.schedule_expr,
+            "next_run": updated.next_run,
+            "prompt": steps.first().map(|s| s.prompt.clone()),
+            "changed": changed,
+        },
     })))
 }
 

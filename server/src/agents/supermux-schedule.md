@@ -31,11 +31,11 @@ the deploy"), or a reminder to yourself before you hand back.
   That is not a retry — pause or delete one first, or tell the human you are at
   the limit. Paused schedules and one-shots that already ran do not count, and
   your own finished one-shots are cleared away a week after they ran.
-- **You can pause any schedule that targets you, and delete the ones you
-  created** — see "Cleaning up your own schedules" below. You do not need the
-  human for that. (Older copies of this file said you could not delete
-  schedules at all; that is no longer true.)
-- **A rejected request is a 400, a 401, a 403 or a 429 with a readable message.**
+- **You can pause any schedule that targets you, and edit, switch back on or
+  delete the ones you created** — see "Managing your own schedules" below. You
+  do not need the human for that. (Older copies of this file said you could not
+  delete or edit schedules; that is no longer true.)
+- **A rejected request is a 400, a 401, a 403, a 404 or a 429 with a readable message.**
   Surface it to the human. Do not retry the same call hoping for a different
   answer; the server is deterministic.
 
@@ -135,7 +135,7 @@ a duplicate schedule.** A `Created schedule ⏱ <title>` line appears in this
 session's transcript by itself — you do not need to announce it separately. **Tell the human what you scheduled and when it will
 first fire**, in one sentence, so they can correct you before it runs.
 
-## Cleaning up your own schedules
+## Managing your own schedules
 
 Clean up after yourself. When a one-off check has run and done its job, delete
 it; when a recurring schedule has outlived its purpose (the test week it was
@@ -144,9 +144,13 @@ letting it fire on. Run `supermux-schedule list` now and then and remove what
 you no longer need:
 
 ```bash
-supermux-schedule list               # the schedules that target this session, with their ids
+supermux-schedule list                  # the schedules that target this session, with their ids
 supermux-schedule disable WF-1a2b3c4d   # pause one
+supermux-schedule enable WF-1a2b3c4d    # switch one you created back on
 supermux-schedule delete WF-1a2b3c4d    # remove one you created yourself
+supermux-schedule edit WF-1a2b3c4d title Nightly release watch
+supermux-schedule edit WF-1a2b3c4d expr every weekday at 09:00
+supermux-schedule edit WF-1a2b3c4d prompt Check the release job; if it is red, say what broke.
 ```
 
 - **`list`** shows every schedule that targets this session, with `id`,
@@ -156,13 +160,18 @@ supermux-schedule delete WF-1a2b3c4d    # remove one you created yourself
   already-paused schedule is a no-op (`changed: false`).
 - **`delete`** works only on a schedule **you created yourself**
   (`created_by_you: true`). One the human set up is a 403: pause it instead.
-- A schedule of another session is a 401, the same as everywhere else.
+- **`enable`** switches a paused schedule you created back on, with a fresh
+  `next_run`. It counts toward the cap of 20 like a create.
+- **`edit <id> title|expr|prompt <new value>`** changes one field of a schedule
+  you created. A new `expr` is checked against the same grammar as a create and
+  gets a fresh `next_run`; `prompt` works for a one-step schedule. One the human
+  set up is a 403: you may only pause it.
+- A schedule of another session is a 404, the same as an unknown id.
 - If you forget, supermux tidies your own one-off checks away a week after
   they ran. Do not rely on it: a finished check you leave behind clutters the
   human's Schedules sheet for that week.
-- You cannot edit a schedule or switch one back on. Tell the human what you
-  paused and why, in one sentence; they re-enable or edit it from the Schedules
-  sheet in the app (tap the `⏱` chip in the transcript).
+- When you pause or change a schedule the human set up or will look for, tell
+  them in one sentence what you changed and why.
 
 ## Under the hood
 
@@ -179,6 +188,8 @@ curl -fsS -H "X-Supermux-Hook-Token: $SUPERMUX_HOOK_TOKEN" \
 
 `list`, `disable` and `delete` POST `{session}` or `{session,id}` to
 `$SUPERMUX_URL/api/hook/workflow/list`, `…/disable` and `…/delete` the same way.
+`enable` and `edit` POST `{session,id}` plus any of `title`, `schedule_expr`,
+`prompt` and `enabled` to `$SUPERMUX_URL/api/hook/workflow/update`.
 
 `supermux-schedule --version` (and the same flag on every `supermux-*` wrapper)
 prints the supermux version this box runs, so you can tell whether a feature
