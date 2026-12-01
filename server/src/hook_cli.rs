@@ -89,6 +89,34 @@ fn plan_browser(argv: &[String], session: &str) -> Result<Call> {
             body: json!({"session":session,"tool":"extension_list","args":{}}),
         });
     }
+    // Lent tabs of the shared browser (no MCP reconnect needed after an upgrade).
+    match argv.first().map(String::as_str) {
+        Some("tabs") if argv.len() == 1 => {
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"list_tabs","args":{}}),
+            });
+        }
+        Some("type") if argv.len() == 4 => {
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"type",
+                    "args":{"tab":argv[1],"selector":argv[2],"text":argv[3]}}),
+            });
+        }
+        Some("type") if argv.len() == 3 && argv[1] == "--json" => {
+            let mut args: Value = serde_json::from_str(&argv[2])
+                .map_err(|e| anyhow!("--json is not valid JSON: {e}"))?;
+            let obj = args.as_object_mut().ok_or_else(|| anyhow!("--json must be an object"))?;
+            obj.remove("session");
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"type","args":args}),
+            });
+        }
+        Some("type") => return Err(anyhow!("usage: supermux-browser type <tab> <selector> <text> | type --json '{{\"tab\":\"tb_…\",\"selector\":\"…\",\"text\":\"…\",\"key\":\"Enter\"}}'")),
+        _ => {}
+    }
     let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
     args.as_object_mut().unwrap().remove("session");
     Ok(Call {
@@ -604,6 +632,19 @@ mod tests {
             .starts_with("cli_"));
         assert_ne!(cancel.body["args"]["request_id"], "not_trusted");
         assert_eq!(call.body["tool"], "actions");
+    }
+
+    #[test]
+    fn browser_cli_types_into_a_lent_tab() {
+        let tabs = plan("supermux-browser", &args(&["tabs"]), "alpha").unwrap();
+        assert_eq!(tabs.body["tool"], "list_tabs");
+        let typed = plan("supermux-browser", &args(&["type", "tb_1", "#a", "3253ND 66"]), "alpha").unwrap();
+        assert_eq!(typed.path, "/api/hook/browser/tool");
+        assert_eq!(typed.body, json!({"session":"alpha","tool":"type","args":{"tab":"tb_1","selector":"#a","text":"3253ND 66"}}));
+        let json = plan("supermux-browser", &args(&["type", "--json", r#"{"tab":"tb_1","text":"x","key":"Enter","session":"beta"}"#]), "alpha").unwrap();
+        assert_eq!(json.body["session"], "alpha");
+        assert_eq!(json.body["args"], json!({"tab":"tb_1","text":"x","key":"Enter"}));
+        assert!(plan("supermux-browser", &args(&["type", "tb_1"]), "alpha").is_err());
     }
 
     #[test]
