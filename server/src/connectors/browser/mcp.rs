@@ -90,6 +90,10 @@ pub fn tool_decls() -> Vec<ToolDecl> {
             description: "Click an element (CSS selector) or viewport coordinates.".into(),
         },
         ToolDecl {
+            name: "browser_type".into(),
+            description: "Type into a field, or pick a dropdown option.".into(),
+        },
+        ToolDecl {
             name: "browser_read".into(),
             description: "Read the page — visible text or HTML, whole page or one element.".into(),
         },
@@ -316,12 +320,13 @@ mod tests {
             vec!["browser".to_string()],
             "shows under the Browser chip"
         );
-        assert_eq!(m.tools.len(), 8, "browser tools on the card");
+        assert_eq!(m.tools.len(), 9, "browser tools on the card");
         let names: Vec<&str> = m.tools.iter().map(|t| t.name.as_str()).collect();
         for want in [
             LIST_TABS_TOOL,
             "browser_navigate",
             "browser_click",
+            "browser_type",
             "browser_read",
             "browser_screenshot",
             TAKEOVER_TOOL,
@@ -354,6 +359,7 @@ mod tests {
         for t in [
             "browser_navigate",
             "browser_click",
+            "browser_type",
             "browser_read",
             "browser_screenshot",
             TAKEOVER_TOOL,
@@ -418,7 +424,7 @@ mod tests {
 
         let list = roundtrip(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         // The three-file mirror (§5.3): whatever the live process advertises is
         // exactly what the card declares. A drift here is a bot calling a tool
         // the store never showed the human.

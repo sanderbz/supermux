@@ -23,6 +23,7 @@ server binary. The dashboard bearer token is NEVER handed to an agent.
 TOOLS
   browser_navigate(url)                    → go there, wait for load, report URL/title
   browser_click(selector | x,y)            → a real CDP mouse click
+  browser_type(text, selector?, clear?, key?) → fill a field (or pick a <select> option)
   browser_read(selector?, max_chars?)      → the page's (or an element's) text
   browser_screenshot()                     → a JPEG of the viewport, as an MCP image
   request_human_takeover(reason, …)        → hand the wheel to the human, and PARK
@@ -151,6 +152,36 @@ CLICK_TOOL = {
                 ),
             },
         },
+    },
+}
+
+TYPE_TOOL = {
+    "name": "browser_type",
+    "description": (
+        "Type into a field in the shared browser or a lent tab: an input, textarea, "
+        "contenteditable, or a <select> (the option whose value or label matches `text` is "
+        "chosen). Pass a CSS `selector` (or omit it to type into the focused field). By "
+        "default the field's current content is replaced; `clear: false` appends. `key` "
+        "(Enter, Tab, Escape, Backspace, ArrowUp/Down/Left/Right) is pressed afterwards. "
+        "Returns the field's resulting value. Refused while the human is driving, and on a "
+        "lent tab whose page is outside its allowed hosts."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "selector": {"type": "string", "description": "CSS selector of the field."},
+            "text": {"type": "string", "maxLength": 16384, "description": "Text to type (or the option to choose)."},
+            "clear": {"type": "boolean", "description": "Replace the current content (default true)."},
+            "key": {"type": "string", "description": "Optional key to press afterwards, e.g. Enter or Tab."},
+            "tab": {
+                "type": "string",
+                "description": (
+                    "Optional. A shared tab id from browser_list_tabs (tb_...). "
+                    "Omit to use your OWN throwaway browser."
+                ),
+            },
+        },
+        "required": ["text"],
     },
 }
 
@@ -312,6 +343,7 @@ TOOLS = [
     LIST_TABS_TOOL,
     NAVIGATE_TOOL,
     CLICK_TOOL,
+    TYPE_TOOL,
     READ_TOOL,
     SCREENSHOT_TOOL,
     TAKEOVER_TOOL,
@@ -466,6 +498,24 @@ def tool_click(args):
     return out if "content" in out else _text_result(out.get("result", out))
 
 
+def tool_type(args):
+    text = args.get("text")
+    if not isinstance(text, str):
+        return _error_result({"error": "browser_type needs a `text`"})
+    payload = {"text": text}
+    selector = (args.get("selector") or "").strip()
+    if selector:
+        payload["selector"] = selector
+    if isinstance(args.get("clear"), bool):
+        payload["clear"] = args["clear"]
+    key = (args.get("key") or "").strip()
+    if key:
+        payload["key"] = key
+    payload.update(_tab_arg(args))
+    out = _call("type", payload)
+    return out if "content" in out else _text_result(out.get("result", out))
+
+
 def tool_read(args):
     payload = {}
     if (args.get("selector") or "").strip():
@@ -527,6 +577,7 @@ HANDLERS = {
     "browser_actions": tool_actions,
     "browser_navigate": tool_navigate,
     "browser_click": tool_click,
+    "browser_type": tool_type,
     "browser_read": tool_read,
     "browser_screenshot": tool_screenshot,
     "request_human_takeover": tool_takeover,

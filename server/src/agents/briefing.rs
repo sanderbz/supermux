@@ -180,7 +180,7 @@ pub fn render(
         } else {
             s.push_str(&format!(
                 "- Shared browser: tabs lent to you: {}. Pass a tab id to browser_navigate / \
-                 browser_click / browser_read / browser_screenshot (browser_list_tabs re-checks \
+                 browser_click / browser_type / browser_read / browser_screenshot (browser_list_tabs re-checks \
                  them); on a login, 2FA or CAPTCHA call request_human_takeover and wait. Need \
                  another tab? Ask the human to lend it — a TAB, not a connector.\n",
                 b.tabs.join("; ")
