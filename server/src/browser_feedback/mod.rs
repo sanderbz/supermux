@@ -47,6 +47,10 @@ pub fn router_for(state: AppState) -> Router {
         .route("/api/sessions/{name}/browser-pairings", post(claim))
         .route("/api/sessions/{name}/browser-bindings", get(list))
         .route("/api/sessions/{name}/browser-bindings/{id}", delete(revoke))
+        // "URL + code": the owner's one place to connect Chrome for all agents.
+        .route("/api/browser/connect-code", post(connect_code))
+        .route("/api/browser/connections", get(connections))
+        .route("/api/browser/connections/{id}", delete(disconnect))
         .with_state(state)
 }
 pub(crate) fn extension_origin_allowed(origin: &HeaderValue) -> bool {
@@ -69,6 +73,7 @@ pub fn public_router_for(state: AppState) -> Router {
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
     Router::new()
+        .route("/api/browser/connect", post(connect))
         .route("/api/browser/pairings", post(create_pairing))
         .route("/api/browser/pairings/{id}", get(poll_pairing))
         .route("/api/browser/bindings/{id}/all-sites", post(renew_all_sites))
@@ -438,6 +443,212 @@ async fn revoke_own(
     Ok(success(json!({"revoked":true})))
 }
 
+// ── "URL + code" ─────────────────────────────────────────────────────────────
+//
+// The simple way to connect Chrome: the owner opens the Chrome card in any
+// chat, which shows this server's URL and a six-digit code; the extension asks
+// for exactly those two things. The result is an "All my agents" binding (every
+// agent on this server, every website except blocked ones, no expiry) whose
+// feedback goes to the chat that showed the code. Only the owner can make a
+// code; a code works once and for ten minutes.
+
+const CONNECT_CODE_TTL: i64 = 600;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectCodeBody {
+    session: String,
+}
+
+/// The origin the extension reaches this server at, from the request.
+fn request_origin(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|p| *p == "https" || *p == "http")
+        .unwrap_or(if host.ends_with(".ts.net") { "https" } else { "http" });
+    payload::origin(&format!("{proto}://{host}")).unwrap_or_else(|_| "http://127.0.0.1".into())
+}
+
+/// `POST /api/browser/connect-code` (owner): a fresh six-digit code.
+async fn connect_code(
+    State(state): State<AppState>,
+    axum::Extension(ctx): axum::Extension<AuthContext>,
+    headers: HeaderMap,
+    Json(body): Json<ConnectCodeBody>,
+) -> Result<Json<Value>, AppError> {
+    if !is_owner(&ctx) {
+        return Err(AppError::Forbidden(
+            "only the Supermux owner can connect Chrome for all agents".into(),
+        ));
+    }
+    crate::scope::authorize_session_for_human(&state, Some(&ctx), &body.session).await?;
+    local_workspace(&state, &body.session).await?;
+    let (user, company) = match &ctx {
+        AuthContext::Owner => (None, None),
+        AuthContext::Human { user_id, company_id, .. } => (Some(*user_id), *company_id),
+    };
+    let at = now();
+    let mut tx = state.pool.begin().await?;
+    if !store::admit(&mut tx, "connect-code", 20, at).await? {
+        tx.commit().await?;
+        return Err(AppError::TooManyRequests("too many codes; retry in one minute".into()));
+    }
+    sqlx::query("DELETE FROM browser_feedback_pairings WHERE expires_at<? AND binding_id IS NULL")
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+    let code = loop {
+        let code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000));
+        let taken: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM browser_feedback_pairings WHERE code_hash=?")
+                .bind(hash(&code))
+                .fetch_one(&mut *tx)
+                .await?;
+        if taken == 0 {
+            break code;
+        }
+    };
+    let unused = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    sqlx::query("INSERT INTO browser_feedback_pairings(id,code_hash,token_hash,origin,created_at,expires_at,scope,agents,session,paired_by_user_id,paired_by_company_id) VALUES(?,?,?,?,?,?,'all','all',?,?,?)")
+        .bind(id("bp")).bind(hash(&code)).bind(hash(&unused)).bind(request_origin(&headers)).bind(at)
+        .bind(at + CONNECT_CODE_TTL).bind(&body.session).bind(user).bind(company)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(success(json!({"code":code,"expires_at":at + CONNECT_CODE_TTL})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectBody {
+    code: String,
+}
+
+/// `POST /api/browser/connect` (the extension, no auth but the code): claim a
+/// code; answers the binding and its token once.
+async fn connect(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectBody>,
+) -> Result<Json<Value>, AppError> {
+    let code = body.code.trim();
+    if code.len() != 6 || !code.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(AppError::BadRequest("enter the six-digit code Supermux shows".into()));
+    }
+    let at = now();
+    let mut tx = state.pool.begin().await?;
+    if !store::admit(&mut tx, "connect-claim", 20, at).await? {
+        tx.commit().await?;
+        return Err(AppError::TooManyRequests("too many attempts; retry in one minute".into()));
+    }
+    let row: Option<(String, String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT id,origin,session,paired_by_user_id,paired_by_company_id FROM browser_feedback_pairings WHERE code_hash=? AND expires_at>? AND claimed_at IS NULL AND session IS NOT NULL AND agents='all'",
+    )
+    .bind(hash(code))
+    .bind(at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((pairing, origin, session, user, user_company)) = row else {
+        tx.commit().await?;
+        return Err(AppError::Conflict(
+            "this code is wrong, already used or expired; Supermux shows a new one".into(),
+        ));
+    };
+    let company: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT company_id FROM sessions WHERE name=?")
+            .bind(&session)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(company) = company else {
+        tx.commit().await?;
+        return Err(AppError::Conflict("the chat that showed this code is gone; show a new code".into()));
+    };
+    let binding_id = id("bb");
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,company_id,paired_by_user_id,paired_by_company_id,scope,expires_at,agents) VALUES(?,?,?,?,?,?,?,?,'all',NULL,'all')")
+        .bind(&binding_id).bind(&origin).bind(&session).bind(hash(&token)).bind(at)
+        .bind(company).bind(user).bind(user_company)
+        .execute(&mut *tx).await?;
+    sqlx::query("UPDATE browser_feedback_pairings SET binding_id=?,claimed_at=?,code_hash=NULL WHERE id=?")
+        .bind(&binding_id)
+        .bind(at)
+        .bind(&pairing)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let b = store::binding(&state.pool, &binding_id).await?.unwrap();
+    if !binding_is_current(&state, &b).await? {
+        sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=? WHERE id=?")
+            .bind(now())
+            .bind(&binding_id)
+            .execute(&state.pool)
+            .await?;
+        return Err(AppError::Forbidden("this code was not made by the Supermux owner".into()));
+    }
+    db::audit::log(
+        &state.pool,
+        "browser_extension",
+        "browser_feedback.connect",
+        &session,
+        json!({"binding":binding_id,"origin":origin,"agents":"all"}),
+    )
+    .await?;
+    let mut summary = binding_summary(&state, &b).await?;
+    summary["token"] = json!(token);
+    Ok(success(summary))
+}
+
+/// `GET /api/browser/connections` (owner): the Chromes connected for all agents.
+async fn connections(
+    State(state): State<AppState>,
+    axum::Extension(ctx): axum::Extension<AuthContext>,
+) -> Result<Json<Value>, AppError> {
+    if !is_owner(&ctx) {
+        return Err(AppError::Forbidden("only the Supermux owner manages Chrome connections".into()));
+    }
+    let mut out = Vec::new();
+    for b in store::all_agent_bindings(&state.pool).await? {
+        if !binding_is_current(&state, &b).await? {
+            continue;
+        }
+        let created: i64 = sqlx::query_scalar("SELECT created_at FROM browser_feedback_bindings WHERE id=?")
+            .bind(&b.id)
+            .fetch_one(&state.pool)
+            .await?;
+        let (connected, offline_since) = state.browser_control.hubs.live(&b.id);
+        out.push(json!({"id":b.id,"session":b.session,"created_at":created,
+            "connected":connected,"offline_since":offline_since}));
+    }
+    Ok(success(json!(out)))
+}
+
+/// `DELETE /api/browser/connections/{id}` (owner): disconnect that Chrome.
+async fn disconnect(
+    State(state): State<AppState>,
+    Path(binding_id): Path<String>,
+    axum::Extension(ctx): axum::Extension<AuthContext>,
+) -> Result<Json<Value>, AppError> {
+    if !is_owner(&ctx) {
+        return Err(AppError::Forbidden("only the Supermux owner manages Chrome connections".into()));
+    }
+    let changed = sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=? WHERE id=? AND agents='all' AND revoked_at IS NULL")
+        .bind(now())
+        .bind(&binding_id)
+        .execute(&state.pool)
+        .await?
+        .rows_affected();
+    if changed == 0 {
+        return Err(AppError::NotFound("connection".into()));
+    }
+    state.browser_control.revoke(&binding_id);
+    db::audit::log(&state.pool, "user", "browser_feedback.disconnect", &binding_id, json!({}))
+        .await?;
+    Ok(success(json!({"disconnected":true})))
+}
+
 struct LocalWorkspace {
     workspace: PathBuf,
     // Company evidence belongs to the company, even when an authorized agent
@@ -731,7 +942,13 @@ async fn accept_feedback(
     Json(mut body): Json<Payload>,
 ) -> Result<Json<Value>, AppError> {
     let binding = authenticated_binding(&state, &headers).await?;
-    let validated = body.validate(&binding.origin)?;
+    // "All my agents": feedback may come from any website the owner is on.
+    let bound = if binding.all_agents() {
+        payload::origin(&body.url)?
+    } else {
+        binding.origin.clone()
+    };
+    let validated = body.validate(&bound)?;
     for (index, annotation) in body.annotations.iter_mut().enumerate() {
         annotation.number = Some(index as u32 + 1);
     }
@@ -1286,6 +1503,57 @@ mod tests {
     async fn cleanup(state: AppState, dir: PathBuf) {
         state.pool.close().await;
         let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn url_and_code_connect_all_agents_and_feedback_comes_from_any_site() {
+        let (state, app, dir) = setup().await;
+        // Only the owner can show a code.
+        let (status, _) = request(&app, Method::POST, "/api/browser/connect-code", None,
+            Some(json!({"session":"agent"}))).await;
+        assert_ne!(status, StatusCode::OK);
+        let (status, c) = request(&app, Method::POST, "/api/browser/connect-code", Some(TOKEN),
+            Some(json!({"session":"agent"}))).await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        let code = c["data"]["code"].as_str().unwrap().to_owned();
+        assert_eq!(code.len(), 6);
+        // A wrong code is refused; the right one connects, once.
+        let (status, _) = request(&app, Method::POST, "/api/browser/connect", None,
+            Some(json!({"code":"000000"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, b) = request(&app, Method::POST, "/api/browser/connect", None,
+            Some(json!({"code":code}))).await;
+        assert_eq!(status, StatusCode::OK, "{b}");
+        assert_eq!(b["data"]["agents"], "all");
+        assert_eq!(b["data"]["scope"], "all");
+        assert_eq!(b["data"]["expires_at"], Value::Null, "no 24 h limit");
+        let token = b["data"]["token"].as_str().unwrap().to_owned();
+        let (status, _) = request(&app, Method::POST, "/api/browser/connect", None,
+            Some(json!({"code":code}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a code works once");
+        let binding = store::binding_for_token(&state.pool, &hash(&token)).await.unwrap().unwrap();
+        assert!(binding.all_agents());
+        assert!(binding_is_current(&state, &binding).await.unwrap());
+        // Every agent has it.
+        assert!(super::hub::enabled(&state).await);
+        // Feedback from any website goes to the chat that showed the code.
+        let (status, f) = request(&app, Method::POST, "/api/browser/feedback", Some(&token),
+            Some(feedback("simple-1", "https://anything.example/page"))).await;
+        assert_eq!(status, StatusCode::OK, "{f}");
+        assert_eq!(f["data"]["session"], "agent");
+        // The owner sees the Chrome and can disconnect it.
+        let (status, list) = request(&app, Method::GET, "/api/browser/connections", Some(TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["data"].as_array().unwrap().len(), 1);
+        assert_eq!(list["data"][0]["connected"], false);
+        let id = list["data"][0]["id"].as_str().unwrap().to_owned();
+        let (status, _) = request(&app, Method::DELETE, &format!("/api/browser/connections/{id}"), Some(TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!super::hub::enabled(&state).await);
+        let (status, _) = request(&app, Method::POST, "/api/browser/feedback", Some(&token),
+            Some(feedback("simple-2", "https://anything.example/page"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a disconnected Chrome sends nothing");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
