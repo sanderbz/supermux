@@ -83,15 +83,20 @@ test('cross-origin or unavailable tab URL fails closed before input dispatch',as
   }
 });
 
-test('a batch stuck past its timeout grace detaches, and a fresh activation is usable after old CDP completion',async()=>{
+test('a batch stuck past its timeout grace re-attaches and control stays on the same tab',async()=>{
   const f=fixture({runGraceMs:30}),held=deferred(),entered=deferred();try{
-    await f.start();f.setCommand(async method=>{if(method==='Runtime.evaluate'){entered.resolve();await held.promise;return {result:{value:'late'}};}return {};});
-    f.sockets[0].receive({type:'command',id:'timeout',steps:[{action:'evaluate',expression:'1'}],timeout_ms:15});await entered.promise;await until(()=>f.detaches.length===1);
-    held.resolve();f.setCommand(async method=>method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:f.tab.url}}}:method==='Runtime.evaluate'?{result:{value:'fresh'}}:{});
-    await f.start();const result=await f.batch([{action:'evaluate',expression:'2'}],'fresh');assert.equal(result.results[0],'fresh');assert.notEqual(f.records.filter(r=>r.type==='auth')[0].lease_id,f.records.filter(r=>r.type==='auth')[1].lease_id);
+    await f.start();f.setCommand(async method=>{if(method==='Runtime.evaluate'){entered.resolve();await held.promise;return {result:{value:'late'}};}return method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:f.tab.url}}}:{};});
+    f.sockets[0].receive({type:'command',id:'timeout',steps:[{action:'evaluate',expression:'1'}],timeout_ms:15});await entered.promise;
+    await until(()=>f.detaches.length===1&&f.attaches.length===2);
+    assert.equal((await f.service.status(7)).state,'active','control stays on');
+    assert.equal(f.sockets.length,1,'same connection');assert.equal(f.sockets[0].readyState,1);
+    assert.equal(f.records.some(r=>r.type==='stop'),false,'no stop sent to Supermux');
+    f.setCommand(async method=>method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:f.tab.url}}}:method==='Runtime.evaluate'?{result:{value:'fresh'}}:{});
+    held.resolve();await new Promise(r=>setTimeout(r,10));
+    const result=await f.batch([{action:'evaluate',expression:'2'}],'fresh');assert.equal(result.ok,true);assert.equal(result.results[0],'fresh');
+    assert.equal(f.records.filter(r=>r.type==='result'&&r.id==='timeout'&&r.ok).length,0,'the stuck batch never reports success');
   }finally{held.resolve();await f.stop();}
 });
-
 test('worker restart detaches persisted grants without silently reconnecting',async()=>{
   const detached=[],badges=[];const chrome={storage:{session:{async get(){return {controlSessions:[{tabId:9}]};},async set(){} }},debugger:{async detach(target){detached.push(target);},onEvent:event(),onDetach:event()},tabs:{async get(){return {id:9,url:'https://example.test/'};},onRemoved:event(),onUpdated:event()},permissions:{onRemoved:event()},action:{async setPopup(){},async setTitle(){},async setBadgeText(value){badges.push(value);}}};
   const service=createControlService({chrome,getConfig:async()=>null,WebSocketClass:class{constructor(){assert.fail('No automatic socket');}}});

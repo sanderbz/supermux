@@ -178,7 +178,16 @@ export function createControlService({chrome:c,getConfig,getAgents=async()=>({})
   }
   function abandon(session,run,code){
     if(run.cancelled)return;run.cancelled=true;run.cancelCode=code;
-    run.grace=setTimeout(()=>{if(session.run===run)void stop(session,code==='timeout'?'A timed-out browser action did not finish':'A cancelled browser action did not finish');},runGraceMs);
+    // Still stuck after the grace (a page that never answers, e.g. a slow
+    // site or its 502): drop that debugger attachment and attach afresh, so
+    // the stuck command can never land and the tab stays controlled. Ending
+    // control here made a slow page cost the owner a re-pairing.
+    run.grace=setTimeout(()=>{
+      if(session.run!==run||session.stopped)return;
+      session.run=null;
+      session.cdpEpoch=(session.cdpEpoch||0)+1;
+      void (async()=>{try{await c.debugger.detach({tabId:session.tabId});}catch{}await heal(session,code==='timeout'?'a timed-out action did not finish':'a cancelled action did not finish');})();
+    },runGraceMs);
   }
   async function execute(session,frame){
     if(typeof frame.id!=='string'||!/^[\w-]{1,100}$/.test(frame.id))return;
