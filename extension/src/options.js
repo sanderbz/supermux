@@ -86,3 +86,45 @@ request('connection.get').then(async c=>{
  else if(c?.paired)connected(c);
  else if(site&&c?.origin&&await chrome.permissions.contains({origins:[permissionFor(c.origin)]}))await newCode();
 }).catch(e=>status(e.message));
+
+// "All my agents": one switch per Supermux server.
+let agentsTimer=null;
+const agentsStatus=m=>$('agents-status').textContent=m;
+async function agentsRender(){
+ let st;try{st=await request('agents.status');}catch(e){agentsStatus(e.message);return;}
+ const list=$('agents-list');list.replaceChildren();
+ for(const s of st.servers){
+  const li=document.createElement('li'),text=document.createElement('span'),state=document.createElement('span'),off=document.createElement('button');
+  text.className='server';text.textContent=s.server.replace(/^https?:\/\//,'');
+  state.className=s.connected?'on':'off';state.textContent=s.connected?'On · connected':s.error||'On · reconnecting…';
+  off.className='quiet';off.type='button';off.textContent='Turn off';
+  off.addEventListener('click',async()=>{off.disabled=true;try{await request('agents.off',{server:s.server});agentsStatus('Turned off for '+s.server);}catch(e){agentsStatus(e.message);}await agentsRender();});
+  li.append(text,state,off);list.append(li);
+ }
+ if(!$('agents-server').value)$('agents-server').value=st.default_server&&!st.servers.some(s=>s.server===st.default_server)?st.default_server:'';
+ const pending=st.pending[0];
+ $('agents-code').hidden=!pending;
+ if(pending){$('agents-code-server').textContent=pending.server;$('agents-code-value').textContent=pending.code;clearTimeout(agentsTimer);agentsTimer=setTimeout(()=>void agentsPoll(pending.server),2500);}
+}
+async function agentsPoll(server){
+ try{const r=await request('agents.poll',{server});
+  if(r.status==='paired'){agentsStatus('All your agents on '+server+' may now use this Chrome.');}
+  else if(r.status==='expired'){agentsStatus('The code expired. Click Turn on again.');}
+ }catch(e){agentsStatus(e.message);}
+ await agentsRender();
+}
+$('agents-add').addEventListener('submit',async event=>{
+ event.preventDefault();agentsStatus('');
+ let server;try{server=endpointOrigin($('agents-server').value.trim());}catch(e){agentsStatus(e.message);return;}
+ // Requested from the user's click, before any asynchronous work.
+ const permission=chrome.permissions.request({origins:[permissionFor(server)]});
+ $('agents-on').disabled=true;
+ try{if(!await permission)throw new Error('Server access was not granted.');await request('agents.start',{server});$('agents-server').value='';}
+ catch(e){agentsStatus(e.message);}
+ finally{$('agents-on').disabled=false;}
+ await agentsRender();
+});
+// Shown on the plain settings page; pairing a website keeps its own flow.
+$('agents').hidden=!!site;
+if(!site)void agentsRender();
+const agentsBeat=site?null:setInterval(()=>{if($('agents-code').hidden)void agentsRender();},5000);agentsBeat?.unref?.();

@@ -74,6 +74,7 @@ pub const LIST_TABS_TOOL: &str = "browser_list_tabs";
 pub fn tool_decls() -> Vec<ToolDecl> {
     vec![
         ToolDecl { name:"browser_connected_tabs".into(), description:"List human-enabled Chrome tabs connected to this agent.".into() },
+        ToolDecl { name:"browser_tab".into(), description:"Pick up a tab of the owner's Chrome, or open a new one (All my agents).".into() },
         ToolDecl { name:"browser_actions".into(), description:"Run a compact batch of actions in an enabled Chrome tab; snapshot refs and screenshots on request.".into() },
         ToolDecl {
             name: LIST_TABS_TOOL.into(),
@@ -171,7 +172,7 @@ pub fn claude_control_flags(path: &std::path::Path) -> Vec<String> {
 /// Codex's supported per-launch TOML override; inherited env names, no secrets.
 pub fn codex_flags(path: &std::path::Path) -> Vec<String> {
     let path = serde_json::to_string(&path.to_string_lossy()).unwrap();
-    vec!["-c".into(), format!("mcp_servers.supermux_browser_control={{command=\"python3\",args=[{path},\"--control-only\"],env_vars=[\"SUPERMUX_URL\",\"SUPERMUX_SESSION\",\"SUPERMUX_HOOK_TOKEN\"],enabled_tools=[\"browser_connected_tabs\",\"browser_actions\"]}}")]
+    vec!["-c".into(), format!("mcp_servers.supermux_browser_control={{command=\"python3\",args=[{path},\"--control-only\"],env_vars=[\"SUPERMUX_URL\",\"SUPERMUX_SESSION\",\"SUPERMUX_HOOK_TOKEN\"],enabled_tools=[\"browser_connected_tabs\",\"browser_tab\",\"browser_actions\"]}}")]
 }
 
 /// The store manifest for the Shared Browser card.
@@ -443,7 +444,7 @@ mod tests {
                 has_tab,
                 !matches!(
                     name,
-                    LIST_TABS_TOOL | "browser_connected_tabs" | "browser_actions"
+                    LIST_TABS_TOOL | "browser_connected_tabs" | "browser_tab" | "browser_actions"
                 ),
                 "{name} tab-argument declaration"
             );

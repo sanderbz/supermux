@@ -1,9 +1,20 @@
 import {createControlService} from './control-session.js';
+import {createHubs} from './hub.js';
 import {endpointOrigin, permissionFor, safeUrl, validateFeedback} from './shared.js';
 const storage=chrome.storage.local;
 void storage.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'});
 const config = async()=> (await storage.get('connection')).connection;
-const controls=createControlService({chrome,getConfig:config});
+// "All my agents": per Supermux server, the owner's pairing that every agent
+// there may use ({[server]: {id, token, origin, session_label}}).
+const agentAccess=async()=>(await storage.get('agentAccess')).agentAccess||{};
+const controls=createControlService({chrome,getConfig:config,getAgents:agentAccess});
+let agentsQueue=Promise.resolve();
+function agentsMutate(fn){const next=agentsQueue.then(async()=>{const {agentAccess:all={},agentPending:pending={}}=await storage.get(['agentAccess','agentPending']);const out=await fn(all,pending);await storage.set({agentAccess:all,agentPending:pending});return out;});agentsQueue=next.catch(()=>{});return next;}
+const hubs=createHubs({chrome,controls,getAgents:agentAccess,removeAgents:server=>agentsMutate(all=>{delete all[server];})});
+void hubs.sync();
+chrome.runtime.onStartup?.addListener(()=>void hubs.sync());
+chrome.alarms?.create('supermux-hubs',{periodInMinutes:1});
+chrome.alarms?.onAlarm.addListener(alarm=>{if(alarm.name==='supermux-hubs')void hubs.sync();});
 let connectionQueue=Promise.resolve();
 function trusted(fn){const next=connectionQueue.then(fn);connectionQueue=next.catch(()=>{});return next;}
 function mutateConnection(fn){return trusted(async()=>{const result=await fn(await config());if(result===null)await storage.remove('connection');else await storage.set({connection:result});await controls.connectionChanged();return result;});}
@@ -166,8 +177,52 @@ async function rememberReceipt(clientId,receipt){
  return trusted(async()=>{const all=(await storage.get('feedbackAttempts')).feedbackAttempts||{};if(!all[clientId])throw new Error('Feedback recovery context is unavailable.');all[clientId]={...all[clientId],receipt_id:receipt.id};await storage.set({feedbackAttempts:all});});
 }
 const receiptTarget=(receipt,authority)=>({...receipt,target:publicBinding(authority.binding)});
+async function agentsHandle(message){
+ const {type}=message;
+ if(type==='agents.status'){
+  const [all,{agentPending:pending={}},live,c]=[await agentAccess(),await storage.get('agentPending'),hubs.status(),await config()];
+  return {default_server:c?.origin||'',servers:Object.entries(all).map(([server,a])=>({server,label:a.session_label||'',connected:!!live[server]?.connected,since:live[server]?.since||null,error:live[server]?.error||''})),
+   pending:Object.entries(pending).filter(([,p])=>p.expires_at*1000>Date.now()).map(([server,p])=>({server,code:p.code,expires_at:p.expires_at}))};
+ }
+ const server=endpointOrigin(message.server||'');
+ if(type==='agents.start'){
+  if(!await chrome.permissions.contains({origins:[permissionFor(server)]}))throw new Error('Grant access to this server first.');
+  let p;
+  try{p=await api(server,'/api/browser/pairings',null,{origin:server,scope:'all',agents:'all'});}
+  catch(e){if([400,422].includes(e.status))throw new Error('This Supermux server does not support All my agents yet. Update Supermux first.');throw e;}
+  if(p?.agents!=='all'||p?.scope!=='all')throw new Error('This Supermux server does not support All my agents yet. Update Supermux first.');
+  await agentsMutate((_all,pending)=>{pending[server]={id:p.id,code:p.code,poll_token:p.poll_token,expires_at:p.expires_at};});
+  return {code:p.code,expires_at:p.expires_at};
+ }
+ if(type==='agents.poll'){
+  const pending=(await storage.get('agentPending')).agentPending?.[server];
+  if(!pending)throw new Error('Turn All my agents on again to get a new code.');
+  let p;
+  try{p=await api(server,`/api/browser/pairings/${encodeURIComponent(pending.id)}`,pending.poll_token);}
+  catch(e){if([404,410].includes(e.status)){await agentsMutate((_all,all2)=>{delete all2[server];});return {status:'expired'};}throw e;}
+  if(p.status!=='paired')return {status:p.status};
+  const b=p.binding;
+  if(b?.agents!=='all'||b.scope!=='all'||typeof b.id!=='string'||typeof b.origin!=='string')throw new Error('The server returned an unexpected pairing.');
+  await agentsMutate((all,all2)=>{all[server]={id:b.id,token:b.token||pending.poll_token,origin:b.origin,session_label:b.session_label||b.session||''};delete all2[server];});
+  await hubs.sync();
+  return {status:'paired'};
+ }
+ if(type==='agents.off'){
+  const a=(await agentAccess())[server];
+  if(a)try{await api(server,`/api/browser/bindings/${encodeURIComponent(a.id)}/revoke`,a.token,{});}catch{}
+  await controls.stopServer(server);
+  await agentsMutate((all,pending)=>{delete all[server];delete pending[server];});
+  await hubs.sync();
+  return true;
+ }
+ throw new Error('Unknown extension action.');
+}
 async function handle(message,sender){
  const {type}=message||{};
+ if(type?.startsWith('agents.')){
+  if(!extensionPage(sender))throw new Error('This action is only available in extension settings.');
+  return agentsHandle(message);
+ }
  if(type?.startsWith('connection.')||type==='pair.start'||type==='pair.poll'||type==='pair.confirm'){
   if(!extensionPage(sender)) throw new Error('This action is only available in extension settings.');
   if(type==='connection.get'){const c=await config(),p=c?.pending?.[message.site];return {...publicConnection(c,message.site),control_tab:!!p?.candidate&&!!await pairingTab(message.from,message.site),pending:p?{id:p.id,code:p.code,expires_at:p.expires_at,scope:scopeOf(p),candidate:publicBinding(p.candidate)}:null};}

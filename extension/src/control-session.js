@@ -30,8 +30,8 @@ const POPUP_WAIT_MS=15000,MAX_TABS=8;
 const ON=['starting','active','reconnecting'];
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
-export function createControlService({chrome:c,getConfig,WebSocketClass=globalThis.WebSocket,runGraceMs=RUN_GRACE_MS,reconnectDelaysMs=RECONNECT_DELAYS_MS,popupWaitMs=POPUP_WAIT_MS}) {
-  if(!c.debugger||!WebSocketClass)return {supported:false,show:async()=>{},connectionChanged:async()=>{},status:async()=>null,bindingSite:async()=>null,handle:async()=>{throw new Error('Browser control requires Chrome 125 or newer.');}};
+export function createControlService({chrome:c,getConfig,getAgents=async()=>({}),WebSocketClass=globalThis.WebSocket,runGraceMs=RUN_GRACE_MS,reconnectDelaysMs=RECONNECT_DELAYS_MS,popupWaitMs=POPUP_WAIT_MS}) {
+  if(!c.debugger||!WebSocketClass)return {supported:false,show:async()=>{},connectionChanged:async()=>{},status:async()=>null,bindingSite:async()=>null,startAgents:async()=>{throw new Error('Browser control requires Chrome 125 or newer.');},stopServer:async()=>{},handle:async()=>{throw new Error('Browser control requires Chrome 125 or newer.');}};
   const sessions=new Map(),shown=new Set(),intents=new Map(),endings=new Map();
   let lifecycle=Promise.resolve(),tabUpdates=Promise.resolve(),actionUpdates=Promise.resolve();
   function serialized(fn){const next=lifecycle.then(fn);lifecycle=next.catch(()=>{});return next;}
@@ -46,7 +46,16 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
     const binding=config?.bindings?.[site];
     return binding?{server:config.origin,epoch:config.epoch||'',site,bindingId:binding.id,token:binding.token,scope:binding.scope==='all'?'all':'origin',expiresAt:binding.scope==='all'&&Number.isFinite(binding.expires_at)?binding.expires_at*1000:null}:null;
   }
-  function same(a,b){return !!a&&!!b&&['server','epoch','site','bindingId','token','scope','expiresAt'].every(key=>a[key]===b[key]);}
+  // "All my agents": one pairing per server that every agent there may use,
+  // on every website except blocked ones, with no expiry.
+  function agentsIdentity(access,server){
+    const a=access?.[server];
+    return a?.id&&a.token&&a.origin?{server,epoch:'agents',site:a.origin,bindingId:a.id,token:a.token,scope:'all',expiresAt:null,agents:true}:null;
+  }
+  async function currentIdentity(authority,config){
+    return authority.agents?agentsIdentity(await getAgents(),authority.server):identity(config??await getConfig(),authority.site);
+  }
+  function same(a,b){return !!a&&!!b&&['server','epoch','site','bindingId','token','scope','expiresAt','agents'].every(key=>a[key]===b[key]);}
   // null when the session may act on `url`, else the failure to raise. An
   // origin binding stays on its exact website; an All websites binding goes
   // anywhere http(s) except blocked sites, until its hard expiry.
@@ -54,7 +63,7 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
     const a=session.authority,changed=()=>failure('authority_changed','The website or connected agent changed. Allow control again.');
     if(a.scope!=='all'){try{return url&&new URL(url).origin===a.site?null:changed();}catch{return changed();}}
     if(session.blockedSite)return failure('blocked_site',BLOCKED_MESSAGE+'.');
-    const expiresAt=Math.min(a.expiresAt||0,session.expiresAt??Infinity);
+    const expiresAt=a.agents?Infinity:Math.min(a.expiresAt||0,session.expiresAt??Infinity);
     if(!expiresAt||Date.now()>=expiresAt)return failure('all_sites_expired',EXPIRED_MESSAGE+'.');
     const why=url?refusal(url,session.blocked):'invalid';
     return why==='blocked'?failure('blocked_site',BLOCKED_MESSAGE+'.'):why?failure('authority_changed','This page cannot be controlled. Allow control again on a regular website.'):null;
@@ -73,7 +82,7 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
     if(!live(session,run))throw failure('control_stopped','Browser control stopped.');
     if(run?.interrupt)throw run.interrupt;
     const [tab,config]=await Promise.all([c.tabs.get(session.tabId),getConfig()]);
-    if(!same(session.authority,identity(config,session.authority.site)))throw failure('authority_changed','The website or connected agent changed. Allow control again.');
+    if(!same(session.authority,await currentIdentity(session.authority,config)))throw failure('authority_changed','The website or connected agent changed. Allow control again.');
     const refused=refusalFor(session,urlOf(session,tab))||(session.authority.scope==='all'&&tab.pendingUrl?refusalFor(session,tab.pendingUrl):null);
     if(refused){if(refused.code==='blocked_site')session.blockedSite=true;throw refused;}
     if(!await c.permissions.contains({origins:[session.authority.server+'/*']}))throw failure('authority_changed','Server access was removed.');
@@ -89,6 +98,7 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
   function bindingFor(config,tab,session){
     let origin=null;const url=tab.url||session?.url;
     try{origin=url&&/^https?:$/.test(new URL(url).protocol)?new URL(url).origin:null;}catch{}
+    if(session?.authority.agents)return {origin,site:session.authority.site,binding:{session_label:'All your agents',scope:'all',agents:'all',owner_paired:true}};
     const site=session?session.authority.site:origin;
     return {origin,site,binding:site?config?.bindings?.[site]:null};
   }
@@ -162,6 +172,7 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
     try{write(session,{type:'stop',reason,...(code?{code}:{})});}catch{}
     try{session.socket?.close(1000,'Control stopped');}catch{}
     try{await c.debugger.detach({tabId:session.tabId});}catch{}
+    try{await c.tabs.update(session.tabId,{autoDiscardable:true});}catch{}
     if(refreshUrl)try{await updateTabCache(session.tabId,session.authority);}catch{}
     if(sessions.get(session.tabId)===session){sessions.delete(session.tabId);await persist();await notify(session.tabId);}
   }
@@ -182,18 +193,31 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
     run.timer=setTimeout(()=>abandon(session,run,'timeout'),frame.timeout_ms??30000);
     let error;
     try{
-      // A batch that arrives while Chrome's debugger is being re-attached waits for it.
-      if(session.healing)await session.healing;
-      run.epoch=session.cdpEpoch;
-      for(const step of frame.steps){
-        await ensure(session,run);
-        run.mutationStep=['click','type','fill','key','scroll','navigate','back','reload','evaluate','dialog'].includes(step.action);run.mayHaveActed=false;
-        const value=await session.cdp.execute(step,run.deadline);
-        await ensure(session,run);run.completed++;
-        write(session,{type:'progress',id:run.id,completed:run.completed});
-        const candidate=[...run.results,value];
-        if(bytes(candidate)>MAX_RESULT)throw failure('result_too_large','Batch output exceeds 8 MiB. Request fewer images or smaller results.');
-        run.results=candidate;
+      for(let attempt=0;;attempt++){
+        try{
+          // A batch that arrives while Chrome's debugger is being re-attached waits for it.
+          if(session.healing)await session.healing;
+          run.epoch=session.cdpEpoch;
+          for(const step of frame.steps){
+            await ensure(session,run);
+            run.mutationStep=['click','type','fill','key','scroll','navigate','back','reload','evaluate','dialog'].includes(step.action);run.mayHaveActed=false;
+            const value=await session.cdp.execute(step,run.deadline);
+            await ensure(session,run);run.completed++;
+            write(session,{type:'progress',id:run.id,completed:run.completed});
+            const candidate=[...run.results,value];
+            if(bytes(candidate)>MAX_RESULT)throw failure('result_too_large','Batch output exceeds 8 MiB. Request fewer images or smaller results.');
+            run.results=candidate;
+          }
+          break;
+        }catch(e){
+          // Chrome dropped the debugger before anything ran: attach again and
+          // run the batch once more, instead of failing a batch that never acted.
+          const detached=e?.code==='debugger_detached'||run.interrupt?.code==='debugger_detached';
+          if(attempt>0||!detached||run.completed>0||run.mayHaveActed||run.cancelled||run.cancelCode||session.stopped)throw e;
+          run.interrupt=null;
+          if(session.healing)await session.healing;
+          if(session.stopped)throw e;
+        }
       }
     }catch(e){
       const cause=run.interrupt&&!run.cancelCode?run.interrupt:e;
@@ -284,7 +308,7 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
           if(message.type==='stop'){fail(true,SERVER_STOPS[message.reason]||'Browser control authentication failed');return;}
           if(message.type!=='ready'||message.lease_id!==session.leaseId||typeof message.connection_id!=='string'||message.connection_id.length>128){fail(true,'Browser control authentication failed');return;}
           // An All websites binding needs the server to agree on the scope.
-          if(authority.scope==='all'&&(message.scope!=='all'||!Number.isFinite(message.expires_at))){fail(true,'This Supermux server does not support All websites control');return;}
+          if(authority.scope==='all'&&(message.scope!=='all'||(authority.agents?message.agents!==true:!Number.isFinite(message.expires_at)))){fail(true,authority.agents?'This Supermux server does not support All my agents':'This Supermux server does not support All websites control');return;}
           if(authority.scope!=='all'&&message.scope!==undefined&&message.scope!=='origin'){fail(true,'Browser control authentication failed');return;}
           settle(null,message);return;
         }
@@ -299,9 +323,12 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
     const authority=session.authority;
     if(authority.scope==='all'){
       session.blocked=blocklist(session,message);
-      session.expiresAt=Math.min(authority.expiresAt,message.expires_at);
       clearTimeout(session.expiryTimer);
-      session.expiryTimer=setTimeout(()=>{void stop(session,EXPIRED_MESSAGE,false,'all_sites_expired');},Math.max(0,Math.min(MAX_TIMER,session.expiresAt-Date.now())));
+      // "All my agents" has no expiry; All websites ends at its hard expiry.
+      if(!authority.agents){
+        session.expiresAt=Math.min(authority.expiresAt,message.expires_at);
+        session.expiryTimer=setTimeout(()=>{void stop(session,EXPIRED_MESSAGE,false,'all_sites_expired');},Math.max(0,Math.min(MAX_TIMER,session.expiresAt-Date.now())));
+      }
     }
     // A server that echoes the tab key keeps several tabs per pairing (popups).
     session.multiTab=message.tab===session.tabKey;
@@ -358,6 +385,14 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
         // A replaced tab (tabs.onReplaced) moves the session to its new id.
         if(!tab){await sleep(500);if(session.stopped)return;tab=await c.tabs.get(session.tabId).catch(()=>null);}
         if(!tab){await stop(session,'The tab closed');return;}
+        // Chrome discarded the tab (Memory Saver, or by hand): load it again
+        // before attaching, or every command would hang on an unloaded page.
+        if(tab.discarded){
+          await c.tabs.reload(session.tabId).catch(()=>{});
+          for(let i=0;i<100&&(tab?.discarded||tab?.status==='loading');i++){await sleep(100);tab=await c.tabs.get(session.tabId).catch(()=>null);}
+          if(!tab){await stop(session,'The tab closed');return;}
+          if(session.stopped)return;
+        }
         const before=urlOf(session,tab);
         if(before){const refused=refusalFor(session,before);if(refused){if(refused.code==='blocked_site')session.blockedSite=true;await stopFor(session,refused,'The tab left the paired website');return;}}
         try{await c.debugger.attach({tabId:session.tabId},'1.3');}
@@ -379,7 +414,10 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
   }
   function newSession({tabId,authority,url,origin,popup=false,opener=null,parentTab=null}){
     const intent=(intents.get(tabId)||0)+(popup?1:0);if(popup)intents.set(tabId,intent);
-    const session={tabId,intent,authority,leaseId:crypto.randomUUID(),tabKey:'tab-'+crypto.randomUUID().replace(/-/g,'').slice(0,16),state:'starting',stopped:false,run:null,currentOrigin:origin,url,popup,opener,parentTab,reattaches:[]};
+    // An "All my agents" tab has a stable key (its Chrome tab id), so the
+    // server keeps the same target when control is picked up again.
+    const tabKey=authority.agents?'ct-'+tabId:'tab-'+crypto.randomUUID().replace(/-/g,'').slice(0,16);
+    const session={tabId,intent,authority,leaseId:crypto.randomUUID(),tabKey,state:'starting',stopped:false,run:null,currentOrigin:origin,url,popup,opener,parentTab,reattaches:[]};
     session.blocked=blocklist(session,null);
     return session;
   }
@@ -387,6 +425,8 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
   async function launch(session){
     clearTimeout(session.authTimer);session.authTimer=setTimeout(()=>{void stop(session,'Browser control initialization timed out');},10000);
     await ensure(session);await attach(session);await ensure(session);
+    // Chrome's Memory Saver must not discard a controlled tab (that ends control).
+    try{await c.tabs.update(session.tabId,{autoDiscardable:false});}catch{}
     clearTimeout(session.authTimer);
     const message=await connect(session);
     if(session.stopped)throw failure('control_stopped','Browser control stopped.');
@@ -426,7 +466,7 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
     await ready;
     if(sessions.has(tabId)||parent.stopped||!ON.includes(parent.state))return;
     if([...sessions.values()].filter(s=>s.authority.bindingId===parent.authority.bindingId).length>=MAX_TABS)return;
-    const config=await getConfig();if(!same(parent.authority,identity(config,parent.authority.site)))return;
+    if(!same(parent.authority,await currentIdentity(parent.authority)))return;
     let origin;try{origin=new URL(url).origin;}catch{return;}
     const session=newSession({tabId,authority:parent.authority,url,origin,popup:true,opener:parent.connectionId,parentTab:parent.tabId});
     if(refusalFor(session,url))return;
@@ -531,11 +571,48 @@ export function createControlService({chrome:c,getConfig,WebSocketClass=globalTh
     for(const child of [...sessions.values()])if(child.parentTab===tabId&&child.tabId!==tabId)await stopTree(child.tabId,reason);
     await stop(sessions.get(tabId),reason,true);
   }
+  // "All my agents": an agent asked (through the server's hub) to control this
+  // tab. No click is needed: the owner switched this on for the server once.
+  async function startAgentsNow(tabId,server){
+    await ready;
+    const existing=sessions.get(tabId);
+    if(existing&&!existing.stopped){
+      if(existing.authority.agents&&existing.authority.server===server&&ON.includes(existing.state))return {tab_key:existing.tabKey};
+      // Another Supermux server (or a pairing of one agent) controls this tab.
+      // Between batches the tab moves to the agent asking now; the other one
+      // picks it up again on its next batch.
+      if(existing.run)throw failure('busy','An agent is running a batch in this tab right now. Try again in a moment.');
+      await stop(existing,'Browser control moved to an agent on another Supermux server');
+    }
+    let tab=await c.tabs.get(tabId).catch(()=>null);
+    if(!tab)throw failure('no_tab','This tab is no longer open.');
+    // A tab Chrome discarded must load again before it can be controlled.
+    if(tab.discarded){await c.tabs.reload(tabId);for(let i=0;i<100&&(tab?.discarded||tab?.status==='loading');i++){await sleep(100);tab=await c.tabs.get(tabId).catch(()=>null);}}
+    const url=tab?.url||await targetUrl(tabId);
+    if(!url||!/^https?:\/\//.test(url))throw failure('not_a_website','This tab does not show a website.');
+    const authority=agentsIdentity(await getAgents(),server);
+    if(!authority)throw failure('not_paired','All my agents is turned off for this Supermux server.');
+    const intent=(intents.get(tabId)||0)+1;intents.set(tabId,intent);
+    endings.delete(tabId);
+    const session=newSession({tabId,authority,url,origin:new URL(url).origin});session.intent=intent;
+    const refused=refusalFor(session,url);if(refused)throw refused;
+    sessions.set(tabId,session);
+    try{await persist();await notify(tabId);await launch(session);return {tab_key:session.tabKey};}
+    catch(e){await stop(session,e.message);throw e;}
+  }
+  const startAgents=(tabId,server)=>serialized(()=>startAgentsNow(tabId,server));
+  // The owner turned "All my agents" off for this server (or it was revoked).
+  async function stopServer(server,reason='All my agents was turned off'){
+    for(const session of [...sessions.values()])if(session.authority.agents&&session.authority.server===server)await stop(session,reason);
+  }
   async function handle(type,tab,sender,siteKey){
     if(type==='control.status')return status(tab.id);
     if(type==='control.start'){if(sessions.has(tab.id))return status(tab.id);const intent=(intents.get(tab.id)||0)+1;intents.set(tab.id,intent);return serialized(()=>start(tab,sender,intent,siteKey));}
     if(type==='control.stop'){intents.set(tab.id,(intents.get(tab.id)||0)+1);endings.delete(tab.id);await stopTree(tab.id,'Stopped by you');return status(tab.id);}
     throw new Error('Unknown browser control action.');
   }
-  return {supported:true,show,status,bindingSite,handle,connectionChanged};
+  // The control key of a tab an agent of this server controls (it survives
+  // Chrome replacing the tab), for the hub's tab list.
+  function agentsKey(tabId,server){const s=sessions.get(tabId);return s&&!s.stopped&&s.authority.agents&&s.authority.server===server?s.tabKey:null;}
+  return {supported:true,show,status,bindingSite,handle,connectionChanged,startAgents,stopServer,agentsKey};
 }

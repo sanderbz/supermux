@@ -312,7 +312,7 @@ LIST_TABS_TOOL = {
 
 CONNECTED_TABS_TOOL = {
     "name": "browser_connected_tabs",
-    "description": "List this agent's human-enabled Chrome extension tabs. Use the returned target for browser_actions. A popup or new tab opened by a controlled tab (e.g. a login window) is listed as its own target with `opener` set to the opening tab's target; a tab whose connection dropped reconnects under the same target.",
+    "description": "List this agent's human-enabled Chrome extension tabs. Use the returned target for browser_actions. When the owner switched on 'All my agents' in the extension, `tabs` also lists the owner's other open tabs: start control on one (or open a new tab) with browser_tab. A popup or new tab opened by a controlled tab (e.g. a login window) is listed as its own target with `opener` set to the opening tab's target; a tab whose connection dropped reconnects under the same target.",
     "inputSchema": {"type": "object", "properties": {}},
 }
 ACTIONS_TOOL = {
@@ -337,8 +337,32 @@ ACTIONS_TOOL = {
     },
 }
 
+TAB_TOOL = {
+    "name": "browser_tab",
+    "description": (
+        "Start browser control on a tab of the owner's Chrome when they switched on 'All my "
+        "agents' in the Supermux extension: pick up an open tab by `tab_id` (from "
+        "browser_connected_tabs) or by `match` (a host such as business.facebook.com, or part "
+        "of a URL), or open a new tab with `url` (in the background unless `active`). With "
+        "`match` and `url`, the URL opens only when no tab matches. Returns the `target` for "
+        "browser_actions. A tab's target stays valid: if control drops, the next "
+        "browser_actions picks the tab up again."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "tab_id": {"type": "integer", "description": "A tab id from browser_connected_tabs `tabs`."},
+            "match": {"type": "string", "description": "Host or part of a URL of an open tab."},
+            "url": {"type": "string", "description": "http(s) URL to open in a new tab."},
+            "active": {"type": "boolean", "description": "Bring an opened tab to the front (default false)."},
+            "browser": {"type": "string", "description": "Optional: which Chrome, when several are connected."},
+        },
+    },
+}
+
 TOOLS = [
     CONNECTED_TABS_TOOL,
+    TAB_TOOL,
     ACTIONS_TOOL,
     LIST_TABS_TOOL,
     NAVIGATE_TOOL,
@@ -443,8 +467,8 @@ def _tab_arg(args):
     return {"tab": tab} if tab else {}
 
 
-def _control_call(tool, args):
-    payload, status = _post_tool(tool, args, 35)
+def _control_call(tool, args, timeout=35):
+    payload, status = _post_tool(tool, args, timeout)
     if status != 200 or payload.get("ok") is False:
         return _error_result({"error":payload.get("error") or f"browser control failed ({status})", "tool":tool})
     return payload
@@ -468,6 +492,12 @@ def tool_actions(args):
     if result.get("ok") is False:
         answer["isError"] = True
     return answer
+
+
+def tool_tab(args):
+    payload = {k: args[k] for k in ("tab_id", "match", "url", "active", "browser") if k in args}
+    out = _control_call("tab", payload, 50)
+    return out if "content" in out else _text_result(out.get("result", out))
 
 
 def tool_list_tabs(_args):
@@ -574,6 +604,7 @@ def tool_takeover(args):
 HANDLERS = {
     "browser_list_tabs": tool_list_tabs,
     "browser_connected_tabs": tool_connected_tabs,
+    "browser_tab": tool_tab,
     "browser_actions": tool_actions,
     "browser_navigate": tool_navigate,
     "browser_click": tool_click,
@@ -719,5 +750,5 @@ def main():
 
 if __name__ == "__main__":
     if "--control-only" in sys.argv[1:]:
-        TOOLS = [tool for tool in TOOLS if tool["name"] in ("browser_connected_tabs", "browser_actions")]
+        TOOLS = [tool for tool in TOOLS if tool["name"] in ("browser_connected_tabs", "browser_tab", "browser_actions")]
     main()

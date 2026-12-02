@@ -117,7 +117,30 @@ fn plan_browser(argv: &[String], session: &str) -> Result<Call> {
         Some("type") => return Err(anyhow!("usage: supermux-browser type <tab> <selector> <text> | type --json '{{\"tab\":\"tb_…\",\"selector\":\"…\",\"text\":\"…\",\"key\":\"Enter\"}}'")),
         _ => {}
     }
-    let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
+    // "All my agents": pick up a tab of the owner's Chrome, or open one.
+    match (argv.first().map(String::as_str), argv.len()) {
+        (Some("open"), 2) => {
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"tab","args":{"url":argv[1]}}),
+            });
+        }
+        (Some("use"), 2) => {
+            let args = match argv[1].parse::<i64>() {
+                Ok(id) => json!({"tab_id":id}),
+                Err(_) => json!({"match":argv[1]}),
+            };
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"tab","args":args}),
+            });
+        }
+        (Some("open" | "use"), _) => {
+            return Err(anyhow!("usage: supermux-browser use <tab_id|host|part of URL> | open <url>"));
+        }
+        _ => {}
+    }
+    let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | use <tab_id|host> | open <url> | tabs | type <tab> <selector> <text> | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
     args.as_object_mut().unwrap().remove("session");
     Ok(Call {
         path: "/api/hook/browser/tool",
@@ -645,6 +668,17 @@ mod tests {
         assert_eq!(json.body["session"], "alpha");
         assert_eq!(json.body["args"], json!({"tab":"tb_1","text":"x","key":"Enter"}));
         assert!(plan("supermux-browser", &args(&["type", "tb_1"]), "alpha").is_err());
+    }
+
+    #[test]
+    fn browser_cli_picks_up_or_opens_a_tab_of_the_owners_chrome() {
+        let by_id = plan("supermux-browser", &args(&["use", "42"]), "alpha").unwrap();
+        assert_eq!(by_id.body, json!({"session":"alpha","tool":"tab","args":{"tab_id":42}}));
+        let by_host = plan("supermux-browser", &args(&["use", "business.facebook.com"]), "alpha").unwrap();
+        assert_eq!(by_host.body["args"], json!({"match":"business.facebook.com"}));
+        let open = plan("supermux-browser", &args(&["open", "https://ads.google.com/"]), "alpha").unwrap();
+        assert_eq!(open.body["args"], json!({"url":"https://ads.google.com/"}));
+        assert!(plan("supermux-browser", &args(&["use"]), "alpha").is_err());
     }
 
     #[test]
