@@ -312,7 +312,7 @@ LIST_TABS_TOOL = {
 
 CONNECTED_TABS_TOOL = {
     "name": "browser_connected_tabs",
-    "description": "List this agent's human-enabled Chrome extension tabs. Use the returned target for browser_actions. When the owner switched on 'All my agents' in the extension, `tabs` also lists the owner's other open tabs: start control on one (or open a new tab) with browser_tab. A popup or new tab opened by a controlled tab (e.g. a login window) is listed as its own target with `opener` set to the opening tab's target; a tab whose connection dropped reconnects under the same target.",
+    "description": "List this agent's human-enabled Chrome extension tabs. Use the returned target for browser_actions. Once the owner connected Chrome, `tabs` also lists the owner's other open tabs: start control on one (or open a new tab) with browser_tab. A popup or new tab opened by a controlled tab (e.g. a login window) is listed as its own target with `opener` set to the opening tab's target; a tab whose connection dropped reconnects under the same target.",
     "inputSchema": {"type": "object", "properties": {}},
 }
 ACTIONS_TOOL = {
@@ -340,8 +340,8 @@ ACTIONS_TOOL = {
 TAB_TOOL = {
     "name": "browser_tab",
     "description": (
-        "Start browser control on a tab of the owner's Chrome when they switched on 'All my "
-        "agents' in the Supermux extension: pick up an open tab by `tab_id` (from "
+        "Start browser control on a tab of the owner's Chrome (once the owner connected it "
+        "with the address and code Supermux shows): pick up an open tab by `tab_id` (from "
         "browser_connected_tabs) or by `match` (a host such as business.facebook.com, or part "
         "of a URL), or open a new tab with `url` (in the background unless `active`). With "
         "`match` and `url`, the URL opens only when no tab matches. Returns the `target` for "

@@ -8,6 +8,20 @@ const config = async()=> (await storage.get('connection')).connection;
 // there may use ({[server]: {id, token, origin, session_label}}).
 const agentAccess=async()=>(await storage.get('agentAccess')).agentAccess||{};
 const controls=createControlService({chrome,getConfig:config,getAgents:agentAccess});
+// The connection annotation feedback goes to when a website has no pairing of
+// its own: the first server switched on for all agents (the chat that showed
+// the code receives it).
+async function agentsDefault(){const [server,a]=Object.entries(await agentAccess())[0]||[];return server&&a?.token?{server,...a}:null;}
+async function connectionFor(site){
+ const c=await config();if(c?.bindings?.[site])return publicConnection(c,site);
+ const a=await agentsDefault();
+ return a?{origin:a.server,site,control_enabled:controls.supported,paired:true,session:a.session,session_label:a.session_label||'your agents',scope:'all',agents:'all',expires_at:null}:publicConnection(c,site);
+}
+// A saved feedback attempt still has the connection it was made with.
+async function attemptCurrent(saved,c){
+ if(saved.epoch==='agents'){const a=(await agentAccess())[saved.origin];return !!a&&a.token===saved.binding?.token;}
+ return saved.origin===c?.origin&&saved.epoch===(c?.epoch||'');
+}
 let agentsQueue=Promise.resolve();
 function agentsMutate(fn){const next=agentsQueue.then(async()=>{const {agentAccess:all={},agentPending:pending={}}=await storage.get(['agentAccess','agentPending']);const out=await fn(all,pending);await storage.set({agentAccess:all,agentPending:pending});return out;});agentsQueue=next.catch(()=>{});return next;}
 const hubs=createHubs({chrome,controls,getAgents:agentAccess,removeAgents:server=>agentsMutate(all=>{delete all[server];})});
@@ -162,12 +176,14 @@ async function feedbackAuthority(tab,payload){
   const c=await config(),all=(await storage.get('feedbackAttempts')).feedbackAttempts||{};
   const saved=all[payload.client_id];
   if(saved){
-   if(saved.site!==site||saved.hash!==hash||saved.origin!==c?.origin||saved.epoch!==(c?.epoch||'')||!saved.binding?.token)throw new Error('This feedback belongs to an earlier connection. Capture again to create a new send.');
+   if(saved.site!==site||saved.hash!==hash||!await attemptCurrent(saved,c)||!saved.binding?.token)throw new Error('This feedback belongs to an earlier connection. Capture again to create a new send.');
    return saved;
   }
-  const binding=c?.bindings?.[site];if(!binding)throw new Error('Connect this website to a Supermux chat first.');
+  const binding=c?.bindings?.[site],agents=binding?null:await agentsDefault();
+  if(!binding&&!agents)throw new Error('Connect Supermux first: open the extension settings and enter your Supermux address and code.');
   if(Object.keys(all).length>=2048)throw new Error('Browser feedback recovery storage is full. Your draft is saved; no new send was started.');
-  const authority={origin:c.origin,epoch:c.epoch||'',site,hash,binding:{...publicBinding(binding),token:binding.token},at:Date.now()};
+  const authority=binding?{origin:c.origin,epoch:c.epoch||'',site,hash,binding:{...publicBinding(binding),token:binding.token},at:Date.now()}
+   :{origin:agents.server,epoch:'agents',site,hash,binding:{id:agents.id,origin:agents.origin,session:agents.session,session_label:agents.session_label,scope:'all',token:agents.token},at:Date.now()};
   const next={...all,[payload.client_id]:authority};
   if(byteSize(next)>4*1024*1024)throw new Error('Browser feedback recovery storage is full. Your draft is saved.');
   await storage.set({feedbackAttempts:next});return authority;
@@ -182,30 +198,22 @@ async function agentsHandle(message){
  if(type==='agents.status'){
   const [all,{agentPending:pending={}},live,c]=[await agentAccess(),await storage.get('agentPending'),hubs.status(),await config()];
   return {default_server:c?.origin||'',servers:Object.entries(all).map(([server,a])=>({server,label:a.session_label||'',connected:!!live[server]?.connected,since:live[server]?.since||null,error:live[server]?.error||''})),
-   pending:Object.entries(pending).filter(([,p])=>p.expires_at*1000>Date.now()).map(([server,p])=>({server,code:p.code,expires_at:p.expires_at}))};
+   pending:[]};
  }
  const server=endpointOrigin(message.server||'');
- if(type==='agents.start'){
+ if(type==='agents.connect'){
+  // "URL + code": the code Supermux shows makes this Chrome usable by every
+  // agent on that server, at once.
   if(!await chrome.permissions.contains({origins:[permissionFor(server)]}))throw new Error('Grant access to this server first.');
-  let p;
-  try{p=await api(server,'/api/browser/pairings',null,{origin:server,scope:'all',agents:'all'});}
-  catch(e){if([400,422].includes(e.status))throw new Error('This Supermux server does not support All my agents yet. Update Supermux first.');throw e;}
-  if(p?.agents!=='all'||p?.scope!=='all')throw new Error('This Supermux server does not support All my agents yet. Update Supermux first.');
-  await agentsMutate((_all,pending)=>{pending[server]={id:p.id,code:p.code,poll_token:p.poll_token,expires_at:p.expires_at};});
-  return {code:p.code,expires_at:p.expires_at};
- }
- if(type==='agents.poll'){
-  const pending=(await storage.get('agentPending')).agentPending?.[server];
-  if(!pending)throw new Error('Turn All my agents on again to get a new code.');
-  let p;
-  try{p=await api(server,`/api/browser/pairings/${encodeURIComponent(pending.id)}`,pending.poll_token);}
-  catch(e){if([404,410].includes(e.status)){await agentsMutate((_all,all2)=>{delete all2[server];});return {status:'expired'};}throw e;}
-  if(p.status!=='paired')return {status:p.status};
-  const b=p.binding;
-  if(b?.agents!=='all'||b.scope!=='all'||typeof b.id!=='string'||typeof b.origin!=='string')throw new Error('The server returned an unexpected pairing.');
-  await agentsMutate((all,all2)=>{all[server]={id:b.id,token:b.token||pending.poll_token,origin:b.origin,session_label:b.session_label||b.session||''};delete all2[server];});
+  const code=String(message.code||'').replace(/\D/g,'');
+  if(code.length!==6)throw new Error('Enter the six-digit code Supermux shows.');
+  let b;
+  try{b=await api(server,'/api/browser/connect',null,{code});}
+  catch(e){if([404,405].includes(e.status))throw new Error('This Supermux server is too old for this extension. Update Supermux first.');throw e;}
+  if(b?.agents!=='all'||b.scope!=='all'||typeof b.id!=='string'||typeof b.origin!=='string'||typeof b.token!=='string'||b.token.length<32)throw new Error('The server returned an unexpected connection.');
+  await agentsMutate((all,pending)=>{all[server]={id:b.id,token:b.token,origin:b.origin,session:b.session,session_label:b.session_label||b.session||''};delete pending[server];});
   await hubs.sync();
-  return {status:'paired'};
+  return {connected:true};
  }
  if(type==='agents.off'){
   const a=(await agentAccess())[server];
@@ -280,7 +288,8 @@ async function handle(message,sender){
   if(type==='popup.status'){
    await controls.show(tab);
    const state=await controls.status(tab.id);
-   return {...(state||{supported:false,state:'idle'}),tab_id:tab.id,regular:regularPage(tab.url)};
+   const live=hubs.status(),servers=Object.keys(await agentAccess());
+   return {...(state||{supported:false,state:'idle'}),tab_id:tab.id,regular:regularPage(tab.url),agents:servers.map(server=>({server,connected:!!live[server]?.connected}))};
   }
   if(!regularPage(tab.url))throw new Error('Open a regular website to use Supermux.');
   if(type==='popup.start')return controls.handle('control.start',tab,{frameId:0,url:tab.url});
@@ -290,7 +299,7 @@ async function handle(message,sender){
   throw new Error('Unknown extension action.');
  }
  const tab=await authorized(sender);
- if(type==='draft.load'){await controls.show(tab);if(message.connection_only)return {connection:publicConnection(await config(),new URL(tab.url).origin)};const key=await draftKey(tab.url);const saved=await drafts(async()=>(await storage.get(key))[key]);return {draft:unpackDraft(saved),connection:publicConnection(await config(),new URL(tab.url).origin)};}
+ if(type==='draft.load'){await controls.show(tab);if(message.connection_only)return {connection:await connectionFor(new URL(tab.url).origin)};const key=await draftKey(tab.url);const saved=await drafts(async()=>(await storage.get(key))[key]);return {draft:unpackDraft(saved),connection:await connectionFor(new URL(tab.url).origin)};}
  if(type==='draft.save'){
   const key=await draftKey(tab.url);return drafts(()=>saveDraft(key,message.draft));
  }
@@ -310,7 +319,7 @@ async function handle(message,sender){
   const authority=await trusted(async()=>{
    const c=await config(),all=(await storage.get('feedbackAttempts')).feedbackAttempts||{};
    const saved=Object.values(all).find(value=>value.receipt_id===message.id&&value.site===new URL(tab.url).origin);
-   if(!saved||saved.origin!==c?.origin||saved.epoch!==(c?.epoch||'')||!saved.binding?.token)throw Object.assign(new Error('This feedback belongs to an earlier connection. Check its original chat for delivery.'),{code:'feedback-context-lost'});
+   if(!saved||!await attemptCurrent(saved,c)||!saved.binding?.token)throw Object.assign(new Error('This feedback belongs to an earlier connection. Check its original chat for delivery.'),{code:'feedback-context-lost'});
    return saved;
   });
   return receiptTarget(await api(authority.origin,`/api/browser/feedback/${encodeURIComponent(message.id)}`,authority.binding.token),authority);
@@ -328,7 +337,7 @@ async function activate(tab){
 // a paired tab opens that popup here; without openPopup it annotates as before.
 async function clicked(tab){
  try{
-  if(controls.supported&&regularPage(tab?.url)&&(await config())?.bindings?.[new URL(tab.url).origin]){
+  if(controls.supported&&regularPage(tab?.url)&&((await config())?.bindings?.[new URL(tab.url).origin]||Object.keys(await agentAccess()).length)){
    await controls.show(tab);
    if(chrome.action.openPopup){await chrome.action.openPopup({windowId:tab.windowId});return;}
   }

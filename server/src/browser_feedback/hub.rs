@@ -124,6 +124,14 @@ impl Hubs {
             hub.stop("revoked");
         }
     }
+    /// Is a Chrome connected for this binding right now? And since when is it
+    /// offline (Unix seconds), if it was connected before.
+    pub fn live(&self, binding: &str) -> (bool, Option<i64>) {
+        (
+            self.live.lock().unwrap().contains_key(binding),
+            self.offline_since.lock().unwrap().get(binding).copied(),
+        )
+    }
     fn all(&self) -> Vec<Arc<Hub>> {
         self.live.lock().unwrap().values().cloned().collect()
     }
@@ -170,7 +178,7 @@ async fn offline(state: &AppState, session: &str) -> AppError {
     let all = bindings(state).await;
     if all.is_empty() {
         return AppError::Conflict(
-            "browser control for all agents is not turned on; ask the owner to switch on \"All my agents\" in the Supermux Chrome extension".into(),
+            "browser control for all agents is not turned on; ask the owner to connect Chrome once (Supermux: Chrome shows an address and a code to enter in the extension)".into(),
         );
     }
     let since = {
