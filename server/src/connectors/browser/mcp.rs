@@ -321,7 +321,7 @@ mod tests {
             vec!["browser".to_string()],
             "shows under the Browser chip"
         );
-        assert_eq!(m.tools.len(), 9, "browser tools on the card");
+        assert_eq!(m.tools.len(), 10, "browser tools on the card");
         let names: Vec<&str> = m.tools.iter().map(|t| t.name.as_str()).collect();
         for want in [
             LIST_TABS_TOOL,
@@ -425,7 +425,7 @@ mod tests {
 
         let list = roundtrip(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         // The three-file mirror (§5.3): whatever the live process advertises is
         // exactly what the card declares. A drift here is a bot calling a tool
         // the store never showed the human.
