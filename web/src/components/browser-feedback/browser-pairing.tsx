@@ -14,8 +14,10 @@ export interface BrowserBinding {
   control_connected?: boolean
   /** `all` = the owner-only "All websites" scope (24 h, blocklisted). */
   scope?: 'origin' | 'all'
-  /** Unix seconds; set only for `all`. */
+  /** Unix seconds; set only for `all` (never for All my agents). */
   expires_at?: number | null
+  /** `all` = "All my agents": every agent on this server may use the browser. */
+  agents?: 'one' | 'all'
 }
 
 /** The server answers an "All websites" code with this and claims nothing until
@@ -212,14 +214,14 @@ export function BrowserFeedbackCard({ session, label, remote = false }: { sessio
         </div>
       </form> : <p className="text-[11px] leading-relaxed text-muted-foreground">{viewer.kind === 'pending' ? 'Checking your access…' : 'Sign in to pair a website with this agent.'}</p>}
       {error && <div className="rounded-lg border border-status-error/20 bg-status-error/5 p-3"><p role="alert" className="text-[11px] leading-relaxed text-status-error">{error}</p>{allowed && <button type="button" onClick={() => { setError(''); void load() }} className="mt-1 flex min-h-11 items-center gap-1.5 text-[11px] text-muted-foreground"><RefreshCw aria-hidden className="size-3" />Refresh connections</button>}</div>}
-      {pairedAll && <p role="status" data-testid="browser-all-sites-paired" className="flex gap-2 rounded-lg bg-status-ready/10 p-3 text-[11px] leading-relaxed text-status-ready-ink"><Check aria-hidden className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 break-all">Code accepted for All websites until {allSitesUntil(pairedAll.expires_at)} (started on {pairedAll.origin}). Control starts in the extension automatically. Disconnect below ends it at any time.</span></p>}
+      {pairedAll && <p role="status" data-testid="browser-all-sites-paired" className="flex gap-2 rounded-lg bg-status-ready/10 p-3 text-[11px] leading-relaxed text-status-ready-ink"><Check aria-hidden className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 break-all">{pairedAll.agents === 'all' ? 'Code accepted: all your agents on this server may now use this Chrome, until you turn it off in the extension or disconnect it below.' : <>Code accepted for All websites until {allSitesUntil(pairedAll.expires_at)} (started on {pairedAll.origin}). Control starts in the extension automatically. Disconnect below ends it at any time.</>}</span></p>}
       {pairedOrigin && <p role="status" className="flex gap-2 rounded-lg bg-status-ready/10 p-3 text-[11px] leading-relaxed text-status-ready-ink"><Check aria-hidden className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 break-all">Code accepted for {pairedOrigin}. Return to the extension to confirm this website and agent and allow control in one click.</span></p>}
     </div>
     {allowed && <div className="border-t border-border bg-fill-soft/20 px-4 py-3">
       <div className="mb-2 flex items-center justify-between gap-2"><h4 className="text-[9px] font-medium uppercase tracking-[.12em] text-muted-foreground">Paired websites</h4><span className="text-[10px] tabular-nums text-muted-foreground">{bindings.length}</span></div>
       {loading ? <p className="flex items-center gap-2 py-2 text-[11px] text-muted-foreground"><Loader2 aria-hidden className="size-3 animate-spin motion-reduce:animate-none" />Loading connections…</p> : bindings.length ? <ul className="max-h-48 divide-y divide-border overflow-y-auto">{bindings.map(binding => <li key={binding.id} className="flex min-h-11 items-center gap-2 py-1">
         <Globe2 aria-hidden className="size-3.5 shrink-0 text-muted-foreground" /><span className="min-w-0 flex-1 truncate text-[11px] text-foreground" title={binding.origin}>{binding.origin}</span>
-        {binding.scope === 'all' && <span data-testid="browser-all-sites-badge" title="This agent may control any website except blocked sites" className="shrink-0 rounded-full bg-status-error/10 px-2 py-1 text-[10px] text-status-error">All websites · until {allSitesUntil(binding.expires_at)}</span>}
+        {binding.scope === 'all' && <span data-testid="browser-all-sites-badge" title={binding.agents === 'all' ? 'Every agent on this server may control this browser, except blocked sites' : 'This agent may control any website except blocked sites'} className="shrink-0 rounded-full bg-status-error/10 px-2 py-1 text-[10px] text-status-error">{binding.agents === 'all' ? 'All my agents · until turned off' : <>All websites · until {allSitesUntil(binding.expires_at)}</>}</span>}
         {binding.control_connected && <span data-testid="browser-control-active" className="shrink-0 rounded-full bg-status-ready/10 px-2 py-1 text-[10px] text-status-ready-ink">Control on</span>}
         <button type="button" disabled={revoking !== null} onClick={() => void revoke(binding)} title={`Disconnect ${binding.origin}`} aria-label={`Disconnect ${binding.origin}`} className="grid size-11 shrink-0 place-items-center rounded-xl text-muted-foreground transition-colors hover:bg-fill-soft hover:text-status-error focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40">{revoking === binding.id ? <Loader2 aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Unplug aria-hidden className="size-3.5" />}</button>
       </li>)}</ul> : <p className="py-1 text-[11px] leading-relaxed text-muted-foreground">Pair a website to connect it to this agent.</p>}

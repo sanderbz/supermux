@@ -63,3 +63,21 @@ The existing website/company/agent binding supplies authority. Each activation g
 `npm run test:control` runs a disposable local React page through the production extension in real Chromium. It verifies Allow/Stop through the toolbar popup page, the badge, that nothing covers a page button in the top-right corner, a debugger detach healing three times and the fourth within a minute ending control, trusted input, nested frames, stale references, navigation, screenshot scroll offsets and cancellation, then reports 20 alternating local batch-versus-separate trials. The benchmark reports request/result counts and UTF-8 command, progress and result bytes; it does not simulate remote latency. The script captures `docs/screenshots/browser-control.png`.
 
 `npm run test:robust` runs local fixture websites in real Chromium (host names mapped to 127.0.0.1): a one-website pairing that does not follow a popup to another website, one-click **All websites · 24 h** in the popup, a 302 chain across three hosts in the controlled tab, a login popup that redirects across three hosts, posts back to its opener and closes itself, a popup landing on a blocked site (never attached) and one redirecting there later (ends only itself), and a WebSocket dropped by the server, also while it refuses connections for a few seconds, reconnecting to the same target.
+
+## All my agents
+
+One switch per Supermux server lets every agent on that server use this Chrome, with no click per tab or per agent.
+
+- **Turn it on:** extension settings → **All my agents** → enter the server address → **Turn on**. As the owner, enter the four-digit code once in any chat on that server (**Pair browser**). Do this for each server, for example the mini and Strato.
+- **What agents can do:**
+  - `browser_connected_tabs` lists the owner's open tabs under `tabs`.
+  - `browser_tab` starts control on a tab by `tab_id`, by `match` (a host or part of a URL), or opens a new background tab with `url`. On the command line this is `supermux-browser use <tab_id|host>` or `supermux-browser open <url>`.
+  - The target a tab returns stays the same while the tab is open.
+- **When control drops:** if Chrome detaches the debugger, discards the tab, or Supermux restarts, the next batch on that target picks the tab up again. A tab under control is never discarded by Chrome's Memory Saver.
+- **If Chrome is not connected:** the agent gets a clear error, and the owner gets one push for each outage.
+- **One tab, two servers:** if an agent on another server asks for a tab that is already controlled, the tab moves to that agent between batches.
+- **What stays the same:**
+  - the blocklist: accounts, payments, banks, government, password managers and Supermux itself;
+  - Chrome's debugging bar on a controlled tab;
+  - **Stop** on a tab;
+  - **Turn off**, which revokes the pairing on the server.

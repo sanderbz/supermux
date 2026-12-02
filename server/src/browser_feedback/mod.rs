@@ -1,5 +1,6 @@
 //! Website-scoped browser-extension pairing and durable feedback outbox.
 pub mod control;
+pub mod hub;
 pub mod payload;
 pub mod sites;
 
@@ -71,6 +72,7 @@ pub fn public_router_for(state: AppState) -> Router {
         .route("/api/browser/pairings", post(create_pairing))
         .route("/api/browser/pairings/{id}", get(poll_pairing))
         .route("/api/browser/bindings/{id}/all-sites", post(renew_all_sites))
+        .route("/api/browser/bindings/{id}/revoke", post(revoke_own))
         .route("/api/browser/feedback", post(accept_feedback))
         .route("/api/browser/feedback/{id}", get(feedback_status))
         .layer(DefaultBodyLimit::max(payload::MAX_BODY))
@@ -85,6 +87,9 @@ struct PairBody {
     /// `origin` (default) or `all`. Old extensions never send it.
     #[serde(default)]
     scope: Option<String>,
+    /// `all`: "All my agents" (needs scope `all`). Old extensions never send it.
+    #[serde(default)]
+    agents: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,6 +129,15 @@ async fn create_pairing(
 ) -> Result<Json<Value>, AppError> {
     let origin = payload::origin(&body.origin)?;
     let scope = parse_scope(body.scope.as_deref())?;
+    let agents = match body.agents.as_deref() {
+        None | Some("one") => "one",
+        Some("all") if scope == "all" => "all",
+        Some(_) => {
+            return Err(AppError::BadRequest(
+                "agents must be \"one\", or \"all\" with scope \"all\"".into(),
+            ))
+        }
+    };
     if body.origin.trim_end_matches('/') != origin {
         return Err(AppError::BadRequest(
             "pairing requires an exact website origin".into(),
@@ -163,11 +177,11 @@ async fn create_pairing(
     };
     let pairing_id = id("bp");
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-    sqlx::query("INSERT INTO browser_feedback_pairings(id,code_hash,token_hash,origin,created_at,expires_at,scope) VALUES(?,?,?,?,?,?,?)")
-        .bind(&pairing_id).bind(hash(&code)).bind(hash(&token)).bind(&origin).bind(at).bind(at+300).bind(scope).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO browser_feedback_pairings(id,code_hash,token_hash,origin,created_at,expires_at,scope,agents) VALUES(?,?,?,?,?,?,?,?)")
+        .bind(&pairing_id).bind(hash(&code)).bind(hash(&token)).bind(&origin).bind(at).bind(at+300).bind(scope).bind(agents).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(success(
-        json!({"id":pairing_id,"code":code,"poll_token":token,"expires_at":at+300,"scope":scope}),
+        json!({"id":pairing_id,"code":code,"poll_token":token,"expires_at":at+300,"scope":scope,"agents":agents}),
     ))
 }
 
@@ -189,7 +203,7 @@ async fn binding_summary(state: &AppState, b: &store::Binding) -> Result<Value, 
     Ok(
         json!({"id":b.id,"origin":b.origin,"session":b.session,"session_label":label,
         "company_id":b.company_id,"company_label":company_label,"control_connected":state.browser_control.connected(&b.id),
-        "scope":b.scope,"expires_at":b.expires_at,
+        "scope":b.scope,"expires_at":b.expires_at,"agents":b.agents,
         "owner_paired":owner_paired(state, b).await.unwrap_or(false)}),
     )
 }
@@ -251,8 +265,12 @@ async fn binding_is_current_at(
         return Ok(false);
     }
     if b.all_sites() {
-        // Hard 24 h expiry, and only ever the owner's capability.
-        if b.expires_at.is_none_or(|expiry| expiry <= at) {
+        // Hard 24 h expiry (not for "All my agents", which lasts until the
+        // owner turns it off), and only ever the owner's capability.
+        if !b.all_agents() && b.expires_at.is_none_or(|expiry| expiry <= at) {
+            return Ok(false);
+        }
+        if b.all_agents() && !owner_paired(state, b).await? {
             return Ok(false);
         }
         if let Some(user_id) = b.paired_by_user_id {
@@ -389,6 +407,35 @@ async fn renew_all_sites(
     let mut summary = binding_summary(&state, &b).await?;
     summary["token"] = json!(token);
     Ok(success(summary))
+}
+
+/// `POST /api/browser/bindings/{id}/revoke` (bearer: that binding's token).
+/// The extension turning a pairing off (e.g. the "All my agents" switch)
+/// revokes it here, so the token authorizes nothing afterwards.
+async fn revoke_own(
+    State(state): State<AppState>,
+    Path(binding_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let b = store::binding_for_token(&state.pool, &hash(bearer(&headers)?))
+        .await?
+        .filter(|b| b.id == binding_id)
+        .ok_or(AppError::Unauthorized)?;
+    sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=? WHERE id=? AND revoked_at IS NULL")
+        .bind(now())
+        .bind(&b.id)
+        .execute(&state.pool)
+        .await?;
+    state.browser_control.revoke(&b.id);
+    db::audit::log(
+        &state.pool,
+        "browser_extension",
+        "browser_feedback.revoke",
+        &b.session,
+        json!({"binding":b.id,"agents":b.agents}),
+    )
+    .await?;
+    Ok(success(json!({"revoked":true})))
 }
 
 struct LocalWorkspace {
@@ -569,7 +616,7 @@ async fn claim(
             return Err(AppError::NotFound(format!("session '{name}'")));
         }
     }
-    let p:Option<store::Pairing> = sqlx::query_as("SELECT id,token_hash,origin,expires_at,binding_id,scope FROM browser_feedback_pairings WHERE code_hash=? AND expires_at>? AND claimed_at IS NULL")
+    let p:Option<store::Pairing> = sqlx::query_as("SELECT id,token_hash,origin,expires_at,binding_id,scope,agents FROM browser_feedback_pairings WHERE code_hash=? AND expires_at>? AND claimed_at IS NULL")
         .bind(hash(&body.code)).bind(at).fetch_optional(&mut *tx).await?;
     let Some(p) = p else {
         tx.commit().await?;
@@ -590,9 +637,10 @@ async fn claim(
             // wider scope, then claim again with scope "all".
             tx.commit().await?;
             return Ok(success(json!({"approval_required":"all","origin":p.origin,
-                "ttl_secs":sites::ALL_SITES_TTL_SECS})));
+                "ttl_secs":sites::ALL_SITES_TTL_SECS,"agents":p.agents})));
         }
-        Some(at + state.browser_control.all_sites_ttl_secs())
+        // "All my agents" has no expiry: it lasts until the owner turns it off.
+        (p.agents != "all").then(|| at + state.browser_control.all_sites_ttl_secs())
     } else {
         if approved != "origin" {
             tx.commit().await?;
@@ -603,7 +651,7 @@ async fn claim(
         None
     };
     let binding_id = id("bb");
-    sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,company_id,paired_by_user_id,paired_by_company_id,scope,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(&binding_id).bind(&p.origin).bind(&name).bind(&p.token_hash).bind(at).bind(company_id).bind(paired_by_user_id).bind(paired_by_company_id).bind(&p.scope).bind(expires_at).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,company_id,paired_by_user_id,paired_by_company_id,scope,expires_at,agents) VALUES(?,?,?,?,?,?,?,?,?,?,?)").bind(&binding_id).bind(&p.origin).bind(&name).bind(&p.token_hash).bind(at).bind(company_id).bind(paired_by_user_id).bind(paired_by_company_id).bind(&p.scope).bind(expires_at).bind(&p.agents).execute(&mut *tx).await?;
     sqlx::query(
         "UPDATE browser_feedback_pairings SET binding_id=?,claimed_at=?,code_hash=NULL WHERE id=?",
     )
@@ -619,7 +667,7 @@ async fn claim(
         "user",
         "browser_feedback.pair",
         &name,
-        json!({"binding":binding_id,"origin":b.origin,"scope":b.scope,"expires_at":b.expires_at}),
+        json!({"binding":binding_id,"origin":b.origin,"scope":b.scope,"expires_at":b.expires_at,"agents":b.agents}),
     )
     .await?;
     Ok(success(binding_summary(&state, &b).await?))

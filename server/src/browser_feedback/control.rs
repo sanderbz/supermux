@@ -34,6 +34,15 @@ const CHECK_RETRY_WINDOW: Duration = Duration::from_secs(60);
 const RESUME_WINDOW: Duration = Duration::from_secs(120);
 /// Live control tabs per binding (a controlled tab plus its popups).
 pub const MAX_TABS_PER_BINDING: usize = 8;
+/// Live control tabs of an "All my agents" binding (every agent's tabs).
+pub const MAX_TABS_ALL_AGENTS: usize = 32;
+
+/// The target of a tab of an all-agents binding: the same for as long as the
+/// Chrome tab exists, so an agent's target survives control dropping and
+/// being picked up again.
+pub(super) fn stable_target(binding: &str, tab_key: &str) -> String {
+    format!("bct_{}", &super::hash(&format!("{binding}:{tab_key}"))[..32])
+}
 
 /// One control activation per (binding id, tab key). An extension that sends
 /// no `tab` in its auth frame (0.5.0 and older) uses `None`, so a second tab
@@ -56,6 +65,8 @@ pub struct ControlBridge {
     cancelled: Mutex<HashMap<(String, String, String), tokio::time::Instant>>,
     /// Test-only shorter lease in milliseconds; 0 means [`CONTROL_LEASE`].
     lease_override_ms: AtomicU64,
+    /// "All my agents": one connected Chrome per all-agents binding.
+    pub(super) hubs: super::hub::Hubs,
     /// Test-only "All websites" lifetime in seconds; 0 means
     /// [`sites::ALL_SITES_TTL_SECS`] (a negative value creates an already
     /// expired binding).
@@ -197,8 +208,17 @@ impl ControlBridge {
             ms => Duration::from_millis(ms),
         }
     }
+    /// The target of the registered activation for (binding, tab key).
+    pub(super) fn registered_target(&self, binding: &str, tab: &str) -> Option<String> {
+        self.peers
+            .lock()
+            .unwrap()
+            .get(&(binding.to_owned(), Some(tab.to_owned())))
+            .map(|p| p.target.clone())
+    }
     /// Ends every tab of this binding (and forgets its resumable tabs).
     pub fn revoke(&self, binding: &str) {
+        self.hubs.revoke(binding);
         self.resumable
             .lock()
             .unwrap()
@@ -218,8 +238,12 @@ impl ControlBridge {
     fn register(&self, peer: Arc<Peer>) -> bool {
         let key = peer.key();
         let mut peers = self.peers.lock().unwrap();
-        if !peers.contains_key(&key)
-            && peers.keys().filter(|(b, _)| *b == key.0).count() >= MAX_TABS_PER_BINDING
+        let limit = if peer.binding.all_agents() {
+            MAX_TABS_ALL_AGENTS
+        } else {
+            MAX_TABS_PER_BINDING
+        };
+        if !peers.contains_key(&key) && peers.keys().filter(|(b, _)| *b == key.0).count() >= limit
         {
             return false;
         }
@@ -318,7 +342,8 @@ impl ControlBridge {
             .lock()
             .unwrap()
             .values()
-            .filter(|p| p.binding.session == session)
+            // An "All my agents" binding is every agent's.
+            .filter(|p| p.binding.session == session || p.binding.all_agents())
             .cloned()
             .collect()
     }
@@ -343,6 +368,8 @@ pub async fn list(state: &AppState, session: &str) -> Result<Value, AppError> {
                 json!({"target":peer.target,"binding_id":peer.binding.id,"lease_id":peer.lease_id,
                 "origin":peer.binding.origin,"url":*peer.url.lock().unwrap(),"title":peer.title,
                 "tab":peer.tab,"opener":peer.opener,
+                "tab_id":super::hub::tab_id_of(state, &peer.binding.id, peer.tab.as_deref()),
+                "all_agents":peer.binding.all_agents(),
                 "lease_expires_at":peer.lease_expires_at(),"scope":peer.binding.scope,
                 "current_origin":*peer.current_origin.lock().unwrap(),
                 "expires_at":peer.binding.expires_at.map(|s| s * 1000)}),
@@ -350,12 +377,21 @@ pub async fn list(state: &AppState, session: &str) -> Result<Value, AppError> {
         }
     }
     targets.sort_by(|a, b| a["target"].as_str().cmp(&b["target"].as_str()));
-    Ok(
-        json!({"targets":targets,"command":"supermux-browser --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"}),
-    )
+    let mut out = json!({"targets":targets,"command":"supermux-browser --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"});
+    // "All my agents": the owner's other tabs, ready to pick up.
+    let (browsers, tabs) = super::hub::listing(state).await;
+    if !browsers.is_empty() {
+        out["browsers"] = json!(browsers);
+        out["tabs"] = json!(tabs);
+        out["pick_up"] = json!("browser_tab {\"tab_id\":…} or {\"match\":\"host\"} or {\"url\":\"https://…\"} (CLI: supermux-browser use <tab_id|host> | open <url>)");
+    }
+    Ok(out)
 }
 
 pub async fn has_binding(state: &AppState, session: &str) -> bool {
+    if super::hub::enabled(state).await {
+        return true;
+    }
     for binding in store::bindings(&state.pool, session)
         .await
         .unwrap_or_default()
@@ -374,8 +410,10 @@ pub async fn with_hint(state: &AppState, session: &str, text: &str) -> String {
     if text.trim_start().starts_with('/') {
         return text.to_string();
     }
+    // Only this agent's own pairings: an "All my agents" tab in use by some
+    // agent must not add the hint to every other agent's prompts.
     for peer in state.browser_control.for_session(session) {
-        if current(state, &peer).await.unwrap_or(false) {
+        if peer.binding.session == session && current(state, &peer).await.unwrap_or(false) {
             return format!("{text}\n\nBrowser control: supermux-browser list.");
         }
     }
@@ -568,16 +606,25 @@ pub async fn actions(state: &AppState, session: &str, args: &Value) -> Result<Va
     let target = args["target"]
         .as_str()
         .ok_or_else(|| AppError::BadRequest("use a target from browser_connected_tabs".into()))?;
-    let peer = state
-        .browser_control
-        .for_session(session)
-        .into_iter()
-        .find(|p| p.target == target)
-        .ok_or_else(|| {
-            AppError::Conflict(
-                "browser control target is no longer connected; list connected tabs again".into(),
-            )
-        })?;
+    let find = || {
+        state
+            .browser_control
+            .for_session(session)
+            .into_iter()
+            .find(|p| p.target == target)
+    };
+    let gone = || {
+        AppError::Conflict(
+            "browser control target is no longer connected; list connected tabs again".into(),
+        )
+    };
+    let peer = match find() {
+        Some(peer) => peer,
+        // A tab of the owner's Chrome ("All my agents") whose control dropped
+        // is picked up again; its target stays the same.
+        None if super::hub::reattach(state, session, target).await? => find().ok_or_else(gone)?,
+        None => return Err(gone()),
+    };
     let (steps, timeout) = validate_steps(args, &peer.binding, &peer.self_hosts)?;
     let lock = state.lock_for(session);
     let guard = lock.lock().await;
@@ -697,6 +744,7 @@ fn valid_tab_key(tab: &str) -> bool {
 pub fn router_for(state: AppState) -> Router {
     Router::new()
         .route("/api/browser/control/ws", get(upgrade))
+        .route("/api/browser/control/hub", get(super::hub::upgrade))
         .with_state(state)
 }
 async fn upgrade(
@@ -793,6 +841,11 @@ async fn serve(mut socket: WebSocket, state: AppState, allowed: bool, host: Opti
     );
     peer.tab = auth.tab;
     peer.opener = opener;
+    if peer.binding.all_agents() {
+        if let Some(tab) = &peer.tab {
+            peer.target = stable_target(&peer.binding.id, tab);
+        }
+    }
     // The new origin (if the tab moved while disconnected) is audited below.
     let arrived = peer.current_origin.lock().unwrap().clone();
     if let Some(r) = &resumed {
@@ -828,6 +881,10 @@ async fn serve(mut socket: WebSocket, state: AppState, allowed: bool, host: Opti
         "resumed":resumed.is_some()});
     if let Some(tab) = &peer.tab {
         ready["tab"] = json!(tab);
+    }
+    if peer.binding.all_agents() {
+        // "All my agents": no expiry; the extension checks for this flag.
+        ready["agents"] = json!(true);
     }
     if peer.binding.all_sites() {
         ready["expires_at"] = json!(peer.binding.expires_at.map(|s| s * 1000));
@@ -1260,6 +1317,146 @@ mod tests {
         (response.status().as_u16(), response.json().await.unwrap())
     }
 
+    const AGENTS_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    async fn hub_socket(h: &Harness) -> Client {
+        let mut request = format!("ws://{}/api/browser/control/hub", h.address)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("origin", EXTENSION.parse().unwrap());
+        tokio_tungstenite::connect_async(request).await.unwrap().0
+    }
+    /// The extension side of a hub-started tab: its own control connection.
+    async fn agents_tab(h: &Harness, tab: i64) -> Client {
+        let mut socket = socket(h, EXTENSION).await;
+        send(&mut socket, json!({"type":"auth","version":1,"token":AGENTS_TOKEN,"binding_id":"bb_agents",
+            "lease_id":format!("lease-{tab}"),"origin":"https://server.test","url":"https://example.test/page",
+            "title":"Page","tab":super::super::hub::tab_key(tab)})).await;
+        let ready = next(&mut socket).await;
+        assert_eq!(ready["type"], "ready", "{ready}");
+        assert_eq!(ready["agents"], true);
+        socket
+    }
+
+    #[tokio::test]
+    async fn all_my_agents_lets_any_agent_pick_up_a_tab_and_heals_a_dropped_one() {
+        let h = harness().await;
+        // Off: a clear error, no hub needed.
+        let (status, body) = hook(&h, "other", "hook-other", "tab", json!({"match":"example.test"})).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("not turned on"), "{body}");
+
+        // The owner (bearer) pairs "All my agents" once, from the chat of `agent`.
+        sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,scope,agents) VALUES('bb_agents','https://server.test','agent',?,?,'all','all')")
+            .bind(super::super::hash(AGENTS_TOKEN)).bind(super::super::now()).execute(&h.state.pool).await.unwrap();
+
+        // Chrome is not connected yet: the agent is told, and the owner notified once.
+        let (status, body) = hook(&h, "other", "hook-other", "tab", json!({"match":"example.test"})).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("not connected"), "{body}");
+
+        // The extension connects its hub and reports two tabs, one of them blocked.
+        let mut hub = hub_socket(&h).await;
+        send(&mut hub, json!({"type":"hub","version":1,"token":AGENTS_TOKEN,"binding_id":"bb_agents"})).await;
+        let ready = next(&mut hub).await;
+        assert_eq!(ready["type"], "ready", "{ready}");
+        assert!(ready["blocked_sites"].as_array().is_some_and(|b| !b.is_empty()));
+        send(&mut hub, json!({"type":"tabs","tabs":[
+            {"tab":5,"url":"https://example.test/page","title":"Page","active":true},
+            {"tab":6,"url":"https://accounts.google.com/","title":"Sign in"}]})).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Another agent (not the one that paired) sees the tab, not the blocked one.
+        let (status, list) = hook(&h, "other", "hook-other", "extension_list", json!({})).await;
+        assert_eq!(status, 200, "{list}");
+        let tabs = list["result"]["tabs"].as_array().unwrap();
+        assert_eq!(tabs.len(), 1, "{list}");
+        assert_eq!(tabs[0]["tab_id"], 5);
+        assert_eq!(list["result"]["browsers"][0]["connected"], true);
+
+        // It asks for the tab by host; the hub is asked to attach; the tab's own
+        // control connection registers; the agent gets the stable target.
+        let state = h.state.clone();
+        let asked = tokio::spawn(async move {
+            super::super::hub::tab(&state, "other", &json!({"match":"example.test"})).await
+        });
+        let attach = next(&mut hub).await;
+        assert_eq!(attach["type"], "attach");
+        assert_eq!(attach["tab"], 5);
+        let mut tab = agents_tab(&h, 5).await;
+        send(&mut hub, json!({"type":"reply","id":attach["id"],"ok":true,"tab":5,"tab_key":"ct-5"})).await;
+        let picked = asked.await.unwrap().unwrap();
+        let target = picked["target"].as_str().unwrap().to_owned();
+        assert_eq!(target, stable_target("bb_agents", "ct-5"));
+
+        // A blocked tab is refused by id.
+        let (status, body) = hook(&h, "other", "hook-other", "tab", json!({"tab_id":6})).await;
+        assert_ne!(status, 200, "{body}");
+
+        // Any agent can act on it; the batch reaches the tab.
+        let address = h.address;
+        let batch = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("http://{address}/api/hook/browser/tool"))
+                .header("X-Supermux-Hook-Token", "hook-other")
+                .json(&json!({"session":"other","tool":"actions","args":{"target":target,"steps":[{"action":"snapshot"}]}}))
+                .send().await.unwrap().json::<Value>().await.unwrap()
+        });
+        let command = next(&mut tab).await;
+        assert_eq!(command["type"], "command");
+        send(&mut tab, json!({"type":"result","id":command["id"],"origin":"https://example.test","ok":true,"completed":1,"results":[{"url":"https://example.test/page"}]})).await;
+        let done = batch.await.unwrap();
+        assert_eq!(done["result"]["ok"], true, "{done}");
+
+        // Chrome drops control of the tab (e.g. a discarded tab): the next batch
+        // on the same target picks the tab up again by itself.
+        send(&mut tab, json!({"type":"stop","reason":"Chrome stopped browser control (target_closed)"})).await;
+        drop(tab);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let target = stable_target("bb_agents", "ct-5");
+        let batch = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("http://{address}/api/hook/browser/tool"))
+                .header("X-Supermux-Hook-Token", "hook-agent")
+                .json(&json!({"session":"agent","tool":"actions","args":{"target":target,"steps":[{"action":"snapshot"}]}}))
+                .send().await.unwrap().json::<Value>().await.unwrap()
+        });
+        let attach = next(&mut hub).await;
+        assert_eq!(attach["type"], "attach", "{attach}");
+        let mut tab = agents_tab(&h, 5).await;
+        send(&mut hub, json!({"type":"reply","id":attach["id"],"ok":true,"tab":5,"tab_key":"ct-5"})).await;
+        let command = next(&mut tab).await;
+        assert_eq!(command["type"], "command");
+        send(&mut tab, json!({"type":"result","id":command["id"],"origin":"https://example.test","ok":true,"completed":1,"results":[{}]})).await;
+        assert_eq!(batch.await.unwrap()["result"]["ok"], true);
+
+        // Opening a new tab goes through the hub too.
+        let state = h.state.clone();
+        let opened = tokio::spawn(async move {
+            super::super::hub::tab(&state, "other", &json!({"url":"https://example.test/new"})).await
+        });
+        let open = next(&mut hub).await;
+        assert_eq!(open["type"], "open");
+        assert_eq!(open["url"], "https://example.test/new");
+        let _tab9 = agents_tab(&h, 9).await;
+        send(&mut hub, json!({"type":"reply","id":open["id"],"ok":true,"tab":9,"tab_key":"ct-9"})).await;
+        assert_eq!(opened.await.unwrap().unwrap()["target"], stable_target("bb_agents", "ct-9"));
+
+        // Chrome goes away: a clear error naming the outage.
+        drop(hub);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (status, body) = hook(&h, "other", "hook-other", "tab", json!({"match":"example.test"})).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("offline since"), "{body}");
+
+        // Revoked: no more hub.
+        sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=1 WHERE id='bb_agents'").execute(&h.state.pool).await.unwrap();
+        let mut hub = hub_socket(&h).await;
+        send(&mut hub, json!({"type":"hub","version":1,"token":AGENTS_TOKEN,"binding_id":"bb_agents"})).await;
+        assert_eq!(next(&mut hub).await["reason"], "revoked");
+    }
+
     #[tokio::test]
     async fn control_socket_requires_extension_origin_and_first_frame_binding_auth() {
         let h = harness().await;
@@ -1532,8 +1729,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let list: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
-        assert_eq!(list["result"]["tools"][1]["name"], "browser_actions");
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(list["result"]["tools"][1]["name"], "browser_tab");
+        assert_eq!(list["result"]["tools"][2]["name"], "browser_actions");
         stdin.write_all((json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_actions","arguments":{"target":target,"steps":[{"action":"snapshot"},{"action":"screenshot"}]}}}).to_string()+"\n").as_bytes()).await.unwrap();
         let command = next(&mut socket).await;
         let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
@@ -1944,6 +2142,7 @@ namespace['main']()
             paired_by_company_id: None,
             scope: scope.into(),
             expires_at,
+            agents: "one".into(),
         }
     }
     fn origin_binding() -> store::Binding {

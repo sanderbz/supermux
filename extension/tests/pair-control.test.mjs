@@ -28,7 +28,7 @@ async function fixture(){
   tabs:{onRemoved:event(),onUpdated:event(),
    async get(id){const tab=tabs.get(id);if(!tab)throw new Error('No tab with id: '+id);return {...tab};},
    async create(value){created.push(value.url);return {id:99,...value};},
-   async update(id,value){activated.push({id,...value});return tabs.get(id);},
+   async update(id,value){if(!("autoDiscardable" in value))activated.push({id,...value});return tabs.get(id);},
    async query(){return [];},
    async sendMessage(_id,message){return message.type==='control.prepare'?{ok:true}:undefined;}},
   debugger:{onEvent:event(),onDetach:event(),async attach(target){attached.push(target.tabId);},async detach(target){detached.push(target.tabId);},
