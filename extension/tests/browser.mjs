@@ -38,7 +38,7 @@ try {
   server=createServer((_req,res)=>{res.setHeader('Content-Type','text/html');res.end(fixture);});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   context=await chromium.launchPersistentContext(profile,{
-    ...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN,ignoreDefaultArgs:['--disable-extensions']}:{channel:'chromium'}),headless:process.env.HEADED!=='1',
+    ...(process.env.SUPERMUX_TEST_CHROME?{executablePath:process.env.SUPERMUX_TEST_CHROME,ignoreDefaultArgs:['--disable-extensions']}:{channel:'chromium'}),headless:process.env.HEADED!=='1',
     args:[`--disable-extensions-except=${extension}`,`--load-extension=${extension}`],
     viewport:{width:1280,height:850},
   });

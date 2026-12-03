@@ -34,7 +34,7 @@ try{
   await new Promise(r=>server.listen(0,'127.0.0.1',r));var site=`http://127.0.0.1:${server.address().port}`;
   const extension=join(profile,'extension');await cp(fileURLToPath(new URL('../dist/',import.meta.url)),extension,{recursive:true});
   const manifest=JSON.parse(await readFile(join(extension,'manifest.json'),'utf8'));manifest.host_permissions=['http://127.0.0.1/*'];await writeFile(join(extension,'manifest.json'),JSON.stringify(manifest));
-  stage('launch');context=await chromium.launchPersistentContext(profile,{...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN,ignoreDefaultArgs:['--disable-extensions']}:{channel:'chromium'}),headless:process.env.HEADED!=='1',args:[`--disable-extensions-except=${extension}`,`--load-extension=${extension}`],viewport:{width:1280,height:900}});
+  stage('launch');context=await chromium.launchPersistentContext(profile,{...(process.env.SUPERMUX_TEST_CHROME?{executablePath:process.env.SUPERMUX_TEST_CHROME,ignoreDefaultArgs:['--disable-extensions']}:{channel:'chromium'}),headless:process.env.HEADED!=='1',args:[`--disable-extensions-except=${extension}`,`--load-extension=${extension}`],viewport:{width:1280,height:900}});
   const worker=context.serviceWorkers()[0]||await context.waitForEvent('serviceworker');
   const page=await context.newPage();await page.goto(`chrome-extension://${new URL(worker.url()).host}/options.html`);
   stage('nothing connected');await until(async()=>await page.locator('#steps').isVisible(),'first-run steps');
