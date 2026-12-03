@@ -362,9 +362,34 @@ TAB_TOOL = {
     },
 }
 
+FIELD_TO_FILE_TOOL = {
+    "name": "browser_field_to_file",
+    "description": (
+        "Save the value of ONE element of a controlled tab (a client secret, an API key shown "
+        "once) straight to a file on the Supermux machine, without the value entering your "
+        "context. Answers with the length and a 4-character fingerprint only. The file is "
+        "0600 (new folders 0700), inside the home folder, never in .maxmax or .supermux; an "
+        "existing file is refused unless `overwrite`. Afterwards the element is left out of "
+        "snapshots and blurred on screen. Password fields are refused. To use the file on "
+        "another machine, copy it (scp) instead of reading it."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "Target from browser_tab or browser_connected_tabs."},
+            "selector": {"type": "string", "description": "CSS selector that matches exactly one element."},
+            "to": {"type": "string", "description": "File path, absolute or ~/…, e.g. ~/secrets/google-oauth.txt"},
+            "overwrite": {"type": "boolean", "description": "Replace an existing file (default false)."},
+            "frame": {"type": "string", "description": "Optional frame id from a snapshot."},
+        },
+        "required": ["target", "selector", "to"],
+    },
+}
+
 TOOLS = [
     CONNECTED_TABS_TOOL,
     TAB_TOOL,
+    FIELD_TO_FILE_TOOL,
     ACTIONS_TOOL,
     LIST_TABS_TOOL,
     NAVIGATE_TOOL,
@@ -502,6 +527,12 @@ def tool_tab(args):
     return out if "content" in out else _text_result(out.get("result", out))
 
 
+def tool_field_to_file(args):
+    payload = {k: args[k] for k in ("target", "selector", "to", "overwrite", "frame") if k in args}
+    out = _control_call("field_to_file", payload, 40)
+    return out if "content" in out else _text_result(out.get("result", out))
+
+
 def tool_list_tabs(_args):
     out = _call("list_tabs", {})
     return out if "content" in out else _text_result(out.get("result", out))
@@ -607,6 +638,7 @@ HANDLERS = {
     "browser_list_tabs": tool_list_tabs,
     "browser_connected_tabs": tool_connected_tabs,
     "browser_tab": tool_tab,
+    "browser_field_to_file": tool_field_to_file,
     "browser_actions": tool_actions,
     "browser_navigate": tool_navigate,
     "browser_click": tool_click,
@@ -752,5 +784,5 @@ def main():
 
 if __name__ == "__main__":
     if "--control-only" in sys.argv[1:]:
-        TOOLS = [tool for tool in TOOLS if tool["name"] in ("browser_connected_tabs", "browser_tab", "browser_actions")]
+        TOOLS = [tool for tool in TOOLS if tool["name"] in ("browser_connected_tabs", "browser_tab", "browser_field_to_file", "browser_actions")]
     main()

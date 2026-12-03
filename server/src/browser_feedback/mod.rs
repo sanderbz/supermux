@@ -2,6 +2,7 @@
 pub mod control;
 pub mod hub;
 pub mod payload;
+pub mod secret;
 pub mod sites;
 
 use crate::{auth_human::AuthContext, db, error::AppError, state::AppState};

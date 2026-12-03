@@ -182,7 +182,7 @@ export function createCdpController({send, origin, navigable=url=>new URL(url).o
         const {root}=await send('DOM.getDocument',{depth:-1,pierce:true},sessionId),excluded=new Set(),passwords=new Set();
         function filter(node,blocked=false,password=false){
           const attributes=node.attributes||[],attrs={};for(let i=0;i<attributes.length;i+=2)attrs[attributes[i]]=attributes[i+1];
-          blocked=blocked||Object.hasOwn(attrs,'data-supermux-overlay')||Object.hasOwn(attrs,'data-supermux-control');
+          blocked=blocked||Object.hasOwn(attrs,'data-supermux-overlay')||Object.hasOwn(attrs,'data-supermux-control')||Object.hasOwn(attrs,'data-supermux-secret');
           password=password||attrs.type?.toLowerCase()==='password';
           if(blocked)excluded.add(node.backendNodeId);if(password)passwords.add(node.backendNodeId);
           for(const child of [...(node.children||[]),...(node.shadowRoots||[]),...(node.contentDocument?[node.contentDocument]:[])])filter(child,blocked,password);

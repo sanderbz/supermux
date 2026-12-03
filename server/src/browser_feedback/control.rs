@@ -1729,9 +1729,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let list: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
         assert_eq!(list["result"]["tools"][1]["name"], "browser_tab");
-        assert_eq!(list["result"]["tools"][2]["name"], "browser_actions");
+        assert_eq!(list["result"]["tools"][2]["name"], "browser_field_to_file");
+        assert_eq!(list["result"]["tools"][3]["name"], "browser_actions");
         stdin.write_all((json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_actions","arguments":{"target":target,"steps":[{"action":"snapshot"},{"action":"screenshot"}]}}}).to_string()+"\n").as_bytes()).await.unwrap();
         let command = next(&mut socket).await;
         let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
