@@ -129,12 +129,14 @@ async fn tool_handler(
     // precede legacy connector grants and lazy headless-browser creation.
     if matches!(
         body.tool.as_str(),
-        "extension_list" | "actions" | "cancel_actions" | "tab"
+        "extension_list" | "actions" | "cancel_actions" | "tab" | "field_to_file"
     ) {
         let result = if body.tool == "extension_list" {
             crate::browser_feedback::control::list(&state, &body.session).await?
         } else if body.tool == "tab" {
             crate::browser_feedback::hub::tab(&state, &body.session, &body.args).await?
+        } else if body.tool == "field_to_file" {
+            crate::browser_feedback::secret::field_to_file(&state, &body.session, &body.args).await?
         } else if body.tool == "cancel_actions" {
             crate::browser_feedback::control::cancel_actions(&state, &body.session, &body.args)
                 .await?

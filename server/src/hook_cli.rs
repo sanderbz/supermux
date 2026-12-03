@@ -141,12 +141,32 @@ fn plan_browser(argv: &[String], session: &str) -> Result<Call> {
             let id = argv[1].parse::<i64>().map_err(|_| anyhow!("usage: supermux-browser close <tab_id>"))?;
             return Ok(tab_call(json!({"tab_id":id,"close":true})));
         }
+        (Some("secret"), _) => {
+            // supermux-browser secret <target> --selector <css> --to <path> [--overwrite]
+            let usage = || anyhow!("usage: supermux-browser secret <target> --selector <css> --to <path> [--overwrite]");
+            let target = argv.get(1).filter(|t| !t.starts_with("--")).ok_or_else(usage)?;
+            let (mut selector, mut to, mut overwrite) = (None, None, false);
+            let mut i = 2;
+            while i < argv.len() {
+                match argv[i].as_str() {
+                    "--selector" => { selector = argv.get(i + 1).cloned(); i += 2; }
+                    "--to" => { to = argv.get(i + 1).cloned(); i += 2; }
+                    "--overwrite" => { overwrite = true; i += 1; }
+                    _ => return Err(usage()),
+                }
+            }
+            let (Some(selector), Some(to)) = (selector, to) else { return Err(usage()) };
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"field_to_file","args":{"target":target,"selector":selector,"to":to,"overwrite":overwrite}}),
+            });
+        }
         (Some("open" | "use" | "front" | "close"), _) => {
             return Err(anyhow!("usage: supermux-browser use <tab_id|host|part of URL> | front <tab_id|host> | open [--front] <url> | close <tab_id>"));
         }
         _ => {}
     }
-    let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | use <tab_id|host> | front <tab_id|host> | open [--front] <url> | close <tab_id> | tabs | type <tab> <selector> <text> | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
+    let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | use <tab_id|host> | front <tab_id|host> | open [--front] <url> | close <tab_id> | secret <target> --selector <css> --to <path> | tabs | type <tab> <selector> <text> | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
     args.as_object_mut().unwrap().remove("session");
     Ok(Call {
         path: "/api/hook/browser/tool",
@@ -692,6 +712,9 @@ mod tests {
         let opened = plan("supermux-browser", &args(&["open", "--front", "https://ads.google.com/"]), "alpha").unwrap();
         assert_eq!(opened.body["args"], json!({"url":"https://ads.google.com/","active":true}));
         assert!(plan("supermux-browser", &args(&["close", "ads.google.com"]), "alpha").is_err());
+        let secret = plan("supermux-browser", &args(&["secret", "bct_1", "--selector", "#secret", "--to", "~/s/google.txt"]), "alpha").unwrap();
+        assert_eq!(secret.body, json!({"session":"alpha","tool":"field_to_file","args":{"target":"bct_1","selector":"#secret","to":"~/s/google.txt","overwrite":false}}));
+        assert!(plan("supermux-browser", &args(&["secret", "bct_1", "--to", "~/x"]), "alpha").is_err());
     }
 
     #[test]
