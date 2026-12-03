@@ -497,7 +497,7 @@ def tool_actions(args):
 
 
 def tool_tab(args):
-    payload = {k: args[k] for k in ("tab_id", "match", "url", "active", "browser") if k in args}
+    payload = {k: args[k] for k in ("tab_id", "match", "url", "active", "close", "browser") if k in args}
     out = _control_call("tab", payload, 50)
     return out if "content" in out else _text_result(out.get("result", out))
 
