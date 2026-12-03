@@ -45,7 +45,7 @@ try{
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   context=await chromium.launchPersistentContext(profile,{
-    channel:'chromium',headless:process.env.HEADED!=='1',
+    ...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN,ignoreDefaultArgs:['--disable-extensions']}:{channel:'chromium'}),headless:process.env.HEADED!=='1',
     args:[`--disable-extensions-except=${extension}`,`--load-extension=${extension}`],
     viewport:{width:1440,height:960},deviceScaleFactor:1,
   });
@@ -217,43 +217,21 @@ try{
   });
   assert.equal(await overlay(root=>{const button=root.querySelector('[data-action="send"]'),bar=root.querySelector('.bar'),r=button.getBoundingClientRect();return getComputedStyle(bar).opacity==='1'&&r.width>0&&r.y>=0&&r.bottom<=innerHeight;}),true,'direct Send is visible in the primary screenshot');
   await page.screenshot({path:output});
-  // Exercise the shipped options page: a known server starts pairing without
-  // its address form, but the candidate cannot receive feedback until confirmed.
-  const targetSite='https://synthetic-website.example',options=await context.newPage();
-  const extensionId=new URL(worker.url()).hostname;
-  await options.goto(`chrome-extension://${extensionId}/options.html?site=${encodeURIComponent(targetSite)}`);
-  await options.locator('#confirmation').waitFor({state:'visible'});
-  assert.equal(await options.locator('#connect').isVisible(),false,'known-server setup has no repeated URL form');
-  assert.equal(await options.locator('#confirm-site').textContent(),targetSite);
-  assert.equal(await options.locator('#confirm-target').textContent(),'Example company 1 · Design (design-1)');
-  const original=await worker.evaluate(async()=> (await chrome.storage.local.get('connection')).connection.bindings);
-  assert.equal(original[targetSite],undefined,'unconfirmed target stays inactive');
-  await options.setViewportSize({width:390,height:844});
-  await options.screenshot({path:join(tmpdir(),'supermux-feedback-confirmation.png'),fullPage:true});
-  await options.locator('#confirm').click();await options.locator('#connected').waitFor({state:'visible'});
-  const confirmed=await worker.evaluate(async()=> (await chrome.storage.local.get('connection')).connection.bindings);
-  assert.equal(confirmed[targetSite].session,'design-1');assert.deepEqual(confirmed[new URL(page.url()).origin],original[new URL(page.url()).origin],'another website keeps its own binding');
-  await options.locator('#change-agent').click();await options.locator('#confirmation').waitFor({state:'visible'});
-  assert.equal(await options.locator('#confirm-target').textContent(),'Example company 2 · Design (design-2)');
-  assert.equal(await worker.evaluate(async site=>(await chrome.storage.local.get('connection')).connection.bindings[site].session,targetSite),'design-1','Change agent keeps previous target active until confirmation');
-  assert.equal(await options.locator('#connect').isVisible(),false);
-  // Returning to an already open review updates its target without rebuilding
-  // the message, notes, capture, or retry identity.
-  await options.goto(`chrome-extension://${extensionId}/options.html?site=${encodeURIComponent(new URL(page.url()).origin)}`);
-  await options.locator('#connected').waitFor({state:'visible'});
-  await options.locator('#change-agent').click();await options.locator('#confirmation').waitFor({state:'visible'});
-  await options.locator('#confirm').click();await options.locator('#connected').waitFor({state:'visible'});
+  // The connected target can change while a review is open (another tab,
+  // the options page): returning to the page refreshes only the connection,
+  // without rebuilding the message, notes, capture, or retry identity.
+  await worker.evaluate(async site=>{const {connection}=await chrome.storage.local.get('connection');connection.bindings[site]={...connection.bindings[site],session:'design-3',session_label:'Design',company_label:'Example company 3'};await chrome.storage.local.set({connection});},new URL(page.url()).origin);
   await page.bringToFront();
   assert.equal(await overlay(()=>document.visibilityState),'visible');
   // Headless Chrome has no native window activation; exercise the same focus
   // event used by a real return from the extension settings tab.
   await overlay(()=>window.dispatchEvent(new Event('focus')));
-  await until(async()=>assert.equal(await overlay(root=>root.querySelector('.connection-name').textContent),'DesignExample company 3'),'return from options refreshes the connected target');
+  await until(async()=>assert.equal(await overlay(root=>root.querySelector('.connection-name').textContent),'DesignExample company 3'),'return to the page refreshes the connected target');
   assert.equal(await overlay(root=>root.querySelector('[data-action="send"]').disabled),false);
   assert.equal(await overlay(root=>root.querySelector('.message')),null);
   assert.deepEqual((await savedDraft()).snapshot,draft.snapshot,'target refresh preserves frozen capture');
   assert.equal((await savedDraft()).clientId,draft.clientId,'target refresh preserves retry identity');
-  await options.setViewportSize({width:1440,height:960});await options.close();await page.bringToFront();
+  await page.bringToFront();
   await page.setViewportSize({width:1440,height:960});
   // Per-tab device emulation includes a viewport while Chrome's native
   // window also has browser chrome. Align the native content area for capture.

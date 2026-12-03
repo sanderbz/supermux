@@ -8,12 +8,20 @@ export async function openPopup(context,worker,tabId){
   await popup.locator('#state:not(:empty)').waitFor();
   return popup;
 }
-// Clicks Allow control / Stop in the popup, then returns to the website tab.
+// Since 0.7.0 there is no "Allow control" button: an agent starts control
+// (through the hub, or `popup.start` for a per-site pairing, which this test
+// uses), and the popup only offers Stop while control runs. 'allow' starts it
+// the way the worker does for a click; 'stop' clicks Stop in the popup.
 export async function press(popup,page,action){
   await popup.bringToFront();
-  await popup.locator(`#control[data-action="${action}"]:not([disabled])`).click();
+  if(action==='allow'){
+    const tabId=Number(new URL(popup.url()).searchParams.get('tab'));
+    const reply=await popup.evaluate(tabId=>chrome.runtime.sendMessage({type:'popup.start',tabId}),tabId);
+    if(!reply?.ok)throw new Error('start failed: '+(reply?.error||'no reply'));
+  }else await popup.locator('#control:not([hidden]):not([disabled])').click();
   await page.bringToFront();
 }
+// The popup's Stop button text while control runs; null when control is off.
 export const control=popup=>popup.locator('#control').evaluate(b=>b.hidden?null:b.textContent);
 export async function icon(worker,tabId){
   return worker.evaluate(async tabId=>({text:await chrome.action.getBadgeText({tabId}),popup:(await chrome.action.getPopup({tabId})).replace(/^chrome-extension:\/\/[^/]+\//,''),color:(await chrome.action.getBadgeBackgroundColor({tabId})).slice(0,3).join(','),title:await chrome.action.getTitle({tabId})}),tabId);
