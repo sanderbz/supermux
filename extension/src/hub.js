@@ -47,6 +47,10 @@ export function createHubs({chrome:c,controls,getAgents,removeAgents,WebSocketCl
         if(!Number.isInteger(m.tab))throw Object.assign(new Error('Unknown tab.'),{code:'no_tab'});
         tabId=m.tab;
       }
+      // Close a tab, or bring it to the front (some menus only open there).
+      if(m.type==='close'){await c.tabs.remove(tabId);send(h,{type:'reply',id:m.id,ok:true,tab:tabId,closed:true});void sendTabs(h);return;}
+      if(m.type==='front'||m.active===true&&m.type==='attach'){const tab=await c.tabs.update(tabId,{active:true});if(tab?.windowId!==undefined)try{await c.windows?.update?.(tab.windowId,{focused:true});}catch{}}
+      if(m.type==='front'){send(h,{type:'reply',id:m.id,ok:true,tab:tabId});return;}
       const result=await controls.startAgents(tabId,h.server);
       send(h,{type:'reply',id:m.id,ok:true,tab:tabId,tab_key:result.tab_key});
     }catch(e){send(h,{type:'reply',id:m.id,ok:false,error:{code:e?.code||'failed',message:String(e?.message||e).slice(0,300)}});}
@@ -62,7 +66,7 @@ export function createHubs({chrome:c,controls,getAgents,removeAgents,WebSocketCl
     if(h.closed||h.socket)return;
     const access=(await getAgents())[h.server];
     if(!access){close(h.server);return;}
-    if(!await c.permissions.contains({origins:[permissionFor(h.server)]}).catch(()=>false)){h.error='Server access is missing. Turn All my agents on again.';retry(h);return;}
+    if(!await c.permissions.contains({origins:[permissionFor(h.server)]}).catch(()=>false)){h.error='Chrome access to this address is missing. Click Allow access.';retry(h);return;}
     const endpoint=new URL('/api/browser/control/hub',h.server);endpoint.protocol=endpoint.protocol==='https:'?'wss:':'ws:';
     let socket;try{socket=new WebSocketClass(endpoint.href);}catch{retry(h);return;}
     h.socket=socket;h.ready=false;
@@ -80,7 +84,7 @@ export function createHubs({chrome:c,controls,getAgents,removeAgents,WebSocketCl
         if(m.reason==='revoked'){h.closed=true;void controls.stopServer(h.server,'All my agents was turned off in Supermux').then(()=>removeAgents(h.server));}
         return;
       }
-      if(m.type==='attach'||m.type==='open')void command(h,m);
+      if(['attach','open','front','close'].includes(m.type))void command(h,m);
     };
     socket.onclose=lost;socket.onerror=()=>{try{socket.close();}catch{}lost();};
   }

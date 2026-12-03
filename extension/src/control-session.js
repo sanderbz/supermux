@@ -20,6 +20,12 @@ const untilText=ms=>new Date(ms).toLocaleString([],{weekday:'short',hour:'2-digi
 // renderer crash, a cross-process navigation). Control re-attaches, at most
 // this many times per minute.
 const REATTACH_LIMIT=3,REATTACH_WINDOW_MS=60000;
+// Another extension (a password manager's menu on a focused field) put its own
+// frame in the tab: Chrome drops the debugger and refuses it until that frame
+// is gone. Control waits for it and takes the tab back by itself.
+const FOREIGN=/chrome-extension:\/\/ URL of different extension|URL of different extension/i;
+const FOREIGN_WAIT_MS=120000;
+const FOREIGN_MESSAGE='Another Chrome extension (often a password manager) opened its own menu inside this tab, and Chrome blocks control while it is open. Supermux takes the tab back as soon as it closes. Avoid focusing that field, or set its value another way.';
 // A lost Supermux connection is retried with backoff for about a minute.
 const RECONNECT_DELAYS_MS=[1000,2000,4000,8000,15000,30000];
 // No frame from the server for this long: the connection is treated as lost.
@@ -204,7 +210,9 @@ export function createControlService({chrome:c,getConfig,getAgents=async()=>({})
     try{
       for(let attempt=0;;attempt++){
         try{
-          // A batch that arrives while Chrome's debugger is being re-attached waits for it.
+          // A batch that arrives while Chrome's debugger is being re-attached
+          // waits for it, unless another extension's menu is blocking it.
+          if(session.foreign)throw failure('extension_frame',FOREIGN_MESSAGE);
           if(session.healing)await session.healing;
           run.epoch=session.cdpEpoch;
           for(const step of frame.steps){
@@ -231,6 +239,7 @@ export function createControlService({chrome:c,getConfig,getAgents=async()=>({})
     }catch(e){
       const cause=run.interrupt&&!run.cancelCode?run.interrupt:e;
       error=run.cancelCode&&e.code==='control_stopped'?{code:run.cancelCode,message:run.cancelCode==='timeout'?'The batch timed out. Browser control is still connected; inspect the page before trying again.':'The batch was cancelled. Browser control is still connected; inspect the page before trying again.'}
+        :FOREIGN.test(String(cause.message||''))?{code:'extension_frame',message:FOREIGN_MESSAGE}
         :{code:cause.code||'action_failed',message:String(cause.message||'Browser action failed.').slice(0,2000)};
     }
     finally{
@@ -241,6 +250,12 @@ export function createControlService({chrome:c,getConfig,getAgents=async()=>({})
     // The server answered the agent when the connection dropped; a reconnected
     // socket never carries this batch's result.
     if(run.interrupt?.code==='connection_lost')return;
+    // Detached mid-batch: say why if another extension's menu is in the way,
+    // instead of a bare "detached" (the re-attach keeps going meanwhile).
+    if(error?.code==='debugger_detached'&&session.healing){
+      for(let i=0;i<20&&session.healing&&!session.foreign;i++)await sleep(100);
+      if(session.foreign)error={code:'extension_frame',message:FOREIGN_MESSAGE};
+    }
     try{
       const tab=await ensure(session);
       write(session,{type:'result',id:run.id,origin:new URL(urlOf(session,tab)).origin,ok:!error,completed:run.completed,results:run.results,...(error?{error,outcome_unknown:!!run.mayHaveActed}:{})});
@@ -404,8 +419,19 @@ export function createControlService({chrome:c,getConfig,getAgents=async()=>({})
         }
         const before=urlOf(session,tab);
         if(before){const refused=refusalFor(session,before);if(refused){if(refused.code==='blocked_site')session.blockedSite=true;await stopFor(session,refused,'The tab left the paired website');return;}}
-        try{await c.debugger.attach({tabId:session.tabId},'1.3');}
-        catch(e){if(!/already attached/i.test(String(e?.message||e)))throw e;}
+        for(const end=Date.now()+FOREIGN_WAIT_MS;;){
+          try{await c.debugger.attach({tabId:session.tabId},'1.3');break;}
+          catch(e){
+            const m=String(e?.message||e);
+            if(/already attached/i.test(m))break;
+            if(!FOREIGN.test(m))throw e;
+            if(!session.foreign){session.foreign=true;void notify(session.tabId);}
+            if(Date.now()>end)throw Object.assign(new Error(m),{foreign:true});
+            await sleep(1000);
+            if(session.stopped||!await c.tabs.get(session.tabId).catch(()=>null))return;
+          }
+        }
+        session.foreign=false;
         if(!live(session)){try{await c.debugger.detach({tabId:session.tabId});}catch{}return;}
         const cdp=session.cdp=controller(session);
         await cdp.initialize();
@@ -416,8 +442,8 @@ export function createControlService({chrome:c,getConfig,getAgents=async()=>({})
         const refused=refusalFor(session,tab.url||url);
         if(refused){if(refused.code==='blocked_site')session.blockedSite=true;await stopFor(session,refused,'The tab left the paired website');return;}
         if(session.authority.scope==='all'&&url)observe(session,url);
-      }catch(e){if(!session.stopped)await stop(session,`Chrome stopped browser control (${reason})`);}
-      finally{if(session.healing===healing)session.healing=null;}
+      }catch(e){if(!session.stopped)await stop(session,e?.foreign?'Another extension kept its menu open in this tab for 2 minutes, so Chrome did not allow control. Pick the tab up again once it is closed.':`Chrome stopped browser control (${reason})`);}
+      finally{if(session.healing===healing)session.healing=null;session.foreign=false;}
     })();
     return healing;
   }

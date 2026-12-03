@@ -126,8 +126,8 @@ mod tests {
             .unwrap()
             .get("n");
         assert_eq!(
-            applied, 51,
-            "expected fifty-one applied migrations (0001-0005, 0007-0052)"
+            applied, 52,
+            "expected fifty-two applied migrations (0001-0005, 0007-0053)"
         );
 
         // 0037 applied cleanly: the new nullable company_id column exists and a

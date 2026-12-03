@@ -52,6 +52,8 @@ pub struct Feedback {
     pub client_id: String,
     pub status: String,
     pub reason: Option<String>,
+    /// The chat this feedback goes to when it is not the connection's own.
+    pub session: Option<String>,
     #[serde(skip)]
     pub artifact_dir: String,
     #[serde(skip)]
@@ -101,13 +103,13 @@ pub async fn by_client(
     binding: &str,
     client: &str,
 ) -> sqlx::Result<Option<Feedback>> {
-    sqlx::query_as("SELECT id,binding_id,client_id,status,reason,artifact_dir,prompt FROM browser_feedback WHERE binding_id=? AND client_id=?").bind(binding).bind(client).fetch_optional(pool).await
+    sqlx::query_as("SELECT id,binding_id,client_id,status,reason,session,artifact_dir,prompt FROM browser_feedback WHERE binding_id=? AND client_id=?").bind(binding).bind(client).fetch_optional(pool).await
 }
 pub async fn get(pool: &SqlitePool, id: &str) -> sqlx::Result<Option<Feedback>> {
-    sqlx::query_as("SELECT id,binding_id,client_id,status,reason,artifact_dir,prompt FROM browser_feedback WHERE id=?").bind(id).fetch_optional(pool).await
+    sqlx::query_as("SELECT id,binding_id,client_id,status,reason,session,artifact_dir,prompt FROM browser_feedback WHERE id=?").bind(id).fetch_optional(pool).await
 }
 pub async fn queued(pool: &SqlitePool) -> sqlx::Result<Vec<Feedback>> {
-    sqlx::query_as("SELECT f.id,f.binding_id,f.client_id,f.status,f.reason,f.artifact_dir,f.prompt FROM browser_feedback f JOIN browser_feedback_bindings b ON b.id=f.binding_id WHERE f.status='queued' AND b.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM browser_feedback earlier JOIN browser_feedback_bindings eb ON eb.id=earlier.binding_id WHERE eb.session=b.session AND eb.revoked_at IS NULL AND earlier.status IN ('queued','sending') AND earlier.rowid<f.rowid) ORDER BY f.updated_at,f.rowid LIMIT 20").fetch_all(pool).await
+    sqlx::query_as("SELECT f.id,f.binding_id,f.client_id,f.status,f.reason,f.session,f.artifact_dir,f.prompt FROM browser_feedback f JOIN browser_feedback_bindings b ON b.id=f.binding_id WHERE f.status='queued' AND b.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM browser_feedback earlier JOIN browser_feedback_bindings eb ON eb.id=earlier.binding_id WHERE COALESCE(earlier.session,eb.session)=COALESCE(f.session,b.session) AND eb.revoked_at IS NULL AND earlier.status IN ('queued','sending') AND earlier.rowid<f.rowid) ORDER BY f.updated_at,f.rowid LIMIT 20").fetch_all(pool).await
 }
 pub async fn transition(
     pool: &SqlitePool,

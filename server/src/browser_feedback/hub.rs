@@ -276,7 +276,7 @@ async fn registered(state: &AppState, hub: &Hub, key: &str) -> Option<String> {
     }
 }
 
-async fn attach(state: &AppState, hub: &Hub, tab: &HubTab) -> Result<Value, AppError> {
+async fn attach(state: &AppState, hub: &Hub, tab: &HubTab, active: bool) -> Result<Value, AppError> {
     if !hub.allowed(&tab.url) {
         return Err(sites::refusal_error(sites::Refusal::Blocked));
     }
@@ -284,9 +284,12 @@ async fn attach(state: &AppState, hub: &Hub, tab: &HubTab) -> Result<Value, AppE
         .browser_control
         .registered_target(&hub.binding.id, &tab.key)
     {
+        if active {
+            request(hub, json!({"type":"front","tab":tab.id})).await?;
+        }
         return Ok(json!({"target":target,"tab_id":tab.id,"url":tab.url,"title":tab.title,"opened":false}));
     }
-    let reply = request(hub, json!({"type":"attach","tab":tab.id})).await?;
+    let reply = request(hub, json!({"type":"attach","tab":tab.id,"active":active})).await?;
     let key = reply_key(&reply).unwrap_or_else(|| tab.key.clone());
     let target = registered(state, hub, &key).await.ok_or_else(|| {
         AppError::Conflict("browser control started but did not connect; try again".into())
@@ -313,7 +316,7 @@ async fn open(state: &AppState, hub: &Hub, url: &str, active: bool) -> Result<Va
 /// active tab wins among several), and/or `url` (opened in a new background
 /// tab when nothing matches, or when it is the only argument). `active: true`
 /// brings an opened tab to the front. `browser` picks one Chrome when the
-/// owner connected several.
+/// owner connected several. `close: true` with `tab_id` closes that tab.
 pub async fn tab(state: &AppState, session: &str, args: &Value) -> Result<Value, AppError> {
     let hubs = connected(state).await;
     let hub = match args["browser"].as_str() {
@@ -324,11 +327,22 @@ pub async fn tab(state: &AppState, session: &str, args: &Value) -> Result<Value,
         return Err(offline(state, session).await);
     };
     let tabs = hub.snapshot();
+    let active = args["active"].as_bool().unwrap_or(false);
     if let Some(id) = args["tab_id"].as_i64() {
         let tab = tabs.iter().find(|t| t.id == id).ok_or_else(|| {
             AppError::NotFound("no such tab in the owner's Chrome; list tabs again".into())
         })?;
-        return attach(state, &hub, tab).await;
+        if args["close"].as_bool() == Some(true) {
+            if !hub.allowed(&tab.url) {
+                return Err(sites::refusal_error(sites::Refusal::Blocked));
+            }
+            request(&hub, json!({"type":"close","tab":tab.id})).await?;
+            return Ok(json!({"tab_id":tab.id,"closed":true}));
+        }
+        return attach(state, &hub, tab, active).await;
+    }
+    if args["close"].as_bool() == Some(true) {
+        return Err(AppError::BadRequest("`close` needs the `tab_id` of the tab to close".into()));
     }
     if let Some(needle) = args["match"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
         let needle = needle.to_ascii_lowercase();
@@ -347,7 +361,7 @@ pub async fn tab(state: &AppState, session: &str, args: &Value) -> Result<Value,
             .collect();
         found.sort_by_key(|t| !t.active);
         if let Some(tab) = found.first() {
-            return attach(state, &hub, tab).await;
+            return attach(state, &hub, tab, active).await;
         }
         if args["url"].as_str().is_none() {
             return Err(AppError::NotFound(format!(
@@ -356,7 +370,7 @@ pub async fn tab(state: &AppState, session: &str, args: &Value) -> Result<Value,
         }
     }
     if let Some(url) = args["url"].as_str() {
-        return open(state, &hub, url, args["active"].as_bool().unwrap_or(false)).await;
+        return open(state, &hub, url, active).await;
     }
     Err(AppError::BadRequest(
         "pass `tab_id`, `match` (host or part of a URL) or `url` (opens a new tab)".into(),
@@ -373,7 +387,7 @@ pub async fn reattach(state: &AppState, session: &str, target: &str) -> Result<b
             .iter()
             .find(|t| super::control::stable_target(&hub.binding.id, &t.key) == target)
         {
-            attach(state, hub, tab).await?;
+            attach(state, hub, tab, false).await?;
             return Ok(true);
         }
     }

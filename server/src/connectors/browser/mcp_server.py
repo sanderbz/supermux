@@ -344,9 +344,10 @@ TAB_TOOL = {
         "with the address and code Supermux shows): pick up an open tab by `tab_id` (from "
         "browser_connected_tabs) or by `match` (a host such as business.facebook.com, or part "
         "of a URL), or open a new tab with `url` (in the background unless `active`). With "
-        "`match` and `url`, the URL opens only when no tab matches. Returns the `target` for "
-        "browser_actions. A tab's target stays valid: if control drops, the next "
-        "browser_actions picks the tab up again."
+        "`match` and `url`, the URL opens only when no tab matches. `active: true` also brings "
+        "a picked-up tab to the front (some menus only open in the front tab). `close: true` "
+        "with `tab_id` closes that tab. Returns the `target` for browser_actions. A tab's "
+        "target stays valid: if control drops, the next browser_actions picks the tab up again."
     ),
     "inputSchema": {
         "type": "object",
@@ -354,7 +355,8 @@ TAB_TOOL = {
             "tab_id": {"type": "integer", "description": "A tab id from browser_connected_tabs `tabs`."},
             "match": {"type": "string", "description": "Host or part of a URL of an open tab."},
             "url": {"type": "string", "description": "http(s) URL to open in a new tab."},
-            "active": {"type": "boolean", "description": "Bring an opened tab to the front (default false)."},
+            "active": {"type": "boolean", "description": "Bring the tab to the front (default false)."},
+            "close": {"type": "boolean", "description": "With tab_id: close that tab."},
             "browser": {"type": "string", "description": "Optional: which Chrome, when several are connected."},
         },
     },
@@ -495,7 +497,7 @@ def tool_actions(args):
 
 
 def tool_tab(args):
-    payload = {k: args[k] for k in ("tab_id", "match", "url", "active", "browser") if k in args}
+    payload = {k: args[k] for k in ("tab_id", "match", "url", "active", "close", "browser") if k in args}
     out = _control_call("tab", payload, 50)
     return out if "content" in out else _text_result(out.get("result", out))
 

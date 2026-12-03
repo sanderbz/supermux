@@ -22,6 +22,8 @@ test('overlay picks safe DOM context, edits, draws, captures visible content wit
  body.dispatchEvent(new w.MouseEvent('pointerup',{clientX:100,clientY:80,bubbles:true,cancelable:true}));
  assert.equal(shadow.querySelectorAll('.pin').length,2);assert.ok(shadow.querySelector('.stroke'));
  w.document.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));w.document.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));assert.equal(shadow.querySelector('.ui').hidden,true);
+ // Closed: nothing stays marked on the page (the SVG layer has no .hidden property; it needs the attribute).
+ assert.ok(shadow.querySelector('.scene').hasAttribute('hidden'));assert.equal(shadow.querySelector('.scene').childElementCount,0);
  w.eval(await readFile(new URL('../dist/content.js',import.meta.url),'utf8'));assert.equal(w.document.querySelectorAll('[data-supermux-overlay]').length,1);assert.equal(shadow.querySelector('.ui').hidden,false);
  await new Promise(r=>setTimeout(r,600));const draft=messages.filter(m=>m.type==='draft.save').at(-1).draft;assert.equal(draft.notes.length,2);assert.equal(JSON.stringify(draft.notes).includes('Hidden account'),false);
  assert.equal(JSON.stringify(draft.notes).includes('old default'),false);assert.equal(JSON.stringify(draft.notes).includes('hidden option'),false);assert.equal(JSON.stringify(draft.notes).includes('secret'),false);
