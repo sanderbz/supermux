@@ -79,6 +79,7 @@ pub fn public_router_for(state: AppState) -> Router {
         .route("/api/browser/bindings/{id}/all-sites", post(renew_all_sites))
         .route("/api/browser/bindings/{id}/revoke", post(revoke_own))
         .route("/api/browser/feedback", post(accept_feedback))
+        .route("/api/browser/agents", get(agents))
         .route("/api/browser/feedback/{id}", get(feedback_status))
         .layer(DefaultBodyLimit::max(payload::MAX_BODY))
         .layer(cors)
@@ -952,14 +953,15 @@ async fn accept_feedback(
     for (index, annotation) in body.annotations.iter_mut().enumerate() {
         annotation.number = Some(index as u32 + 1);
     }
+    let recipient = recipient(&state, &binding, body.session.as_deref()).await?;
+    let target = recipient.as_deref().unwrap_or(&binding.session).to_string();
     // Serialize accepts against revoke and session sends, without waking it.
-    let lock = state.lock_for(&binding.session);
+    let lock = state.lock_for(&target);
     let _guard = lock.lock().await;
     let binding = authenticated_binding(&state, &headers).await?;
     if let Some(f) = store::by_client(&state.pool, &binding.id, &body.client_id).await? {
-        return Ok(success(
-            json!({"id":f.id,"status":f.status,"session":binding.session}),
-        ));
+        let session = f.session.unwrap_or(binding.session);
+        return Ok(success(json!({"id":f.id,"status":f.status,"session":session})));
     }
     let pending:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM browser_feedback WHERE binding_id=? AND status IN ('queued','sending')").bind(&binding.id).fetch_one(&state.pool).await?;
     if pending >= 30 {
@@ -975,7 +977,7 @@ async fn accept_feedback(
     if total.saturating_add(bytes_total as i64) > 1024 * 1024 * 1024 {
         return Err(AppError::TooManyRequests("stored browser feedback reached its 1 GiB limit; completed feedback expires after 30 days".into()));
     }
-    let workspace = local_workspace(&state, &binding.session).await?;
+    let workspace = local_workspace(&state, &target).await?;
     let feedback_id = id("bf");
     let dir = artifact_directory(&workspace.artifact_root, &feedback_id).await?;
     let result:Result<String,AppError> = async {
@@ -1007,29 +1009,84 @@ async fn accept_feedback(
         }
     };
     let at = now();
-    if let Err(e) = sqlx::query("INSERT INTO browser_feedback(id,binding_id,client_id,status,artifact_dir,prompt,bytes_total,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?,?,?)")
-        .bind(&feedback_id).bind(&binding.id).bind(&body.client_id).bind(dir.to_string_lossy().as_ref()).bind(&prompt).bind(bytes_total as i64).bind(at).bind(at).execute(&state.pool).await {
+    if let Err(e) = sqlx::query("INSERT INTO browser_feedback(id,binding_id,client_id,status,session,artifact_dir,prompt,bytes_total,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?,?,?,?)")
+        .bind(&feedback_id).bind(&binding.id).bind(&body.client_id).bind(&recipient).bind(dir.to_string_lossy().as_ref()).bind(&prompt).bind(bytes_total as i64).bind(at).bind(at).execute(&state.pool).await {
         let _=tokio::fs::remove_dir_all(&dir).await;return Err(e.into());
     }
     db::audit::log(
         &state.pool,
         "browser-extension",
         "browser_feedback.queue",
-        &binding.session,
+        &target,
         json!({"feedback":feedback_id,"binding":binding.id,"annotations":body.annotations.len()}),
     )
     .await?;
-    let company_id = db::sessions::get(&state.pool, &binding.session)
+    let company_id = db::sessions::get(&state.pool, &target)
         .await?
         .and_then(|s| s.company_id);
     let _ = state.sse_tx.send(crate::state::SseEvent {
         event: "browser-feedback".into(),
         company_id,
-        payload: json!({"id":feedback_id,"session":binding.session,"status":"queued"}),
+        payload: json!({"id":feedback_id,"session":target,"status":"queued"}),
     });
     Ok(success(
-        json!({"id":feedback_id,"status":"queued","session":binding.session}),
+        json!({"id":feedback_id,"status":"queued","session":target}),
     ))
+}
+/// The chat a feedback goes to when the extension picked one: only an "All my
+/// agents" connection (made by the owner) may choose, and only a live chat.
+/// `None`: the connection's own chat.
+async fn recipient(
+    state: &AppState,
+    binding: &store::Binding,
+    wanted: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let Some(wanted) = wanted.filter(|w| *w != binding.session) else {
+        return Ok(None);
+    };
+    if !binding.all_agents() {
+        return Err(AppError::BadRequest(
+            "this connection sends to its own chat only".into(),
+        ));
+    }
+    match db::sessions::get(&state.pool, wanted).await? {
+        Some(s) if s.archived == 0 && s.host_id.is_none() && matches!(s.provider.as_str(), "claude" | "codex") => Ok(Some(s.name)),
+        _ => Err(AppError::BadRequest(
+            "that chat no longer exists; pick another one".into(),
+        )),
+    }
+}
+/// The chats an "All my agents" connection can send feedback to, for the
+/// extension's picker: the owner's live chats, most recently used first.
+async fn agents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let binding = authenticated_binding(&state, &headers).await?;
+    if !binding.all_agents() {
+        return Err(AppError::Forbidden(
+            "only an All my agents connection can list chats".into(),
+        ));
+    }
+    let companies: std::collections::HashMap<i64, String> = db::companies::list(&state.pool, true)
+        .await?
+        .into_iter()
+        .map(|c| (c.id, c.display_name))
+        .collect();
+    let mut list = db::sessions::list(&state.pool).await?;
+    list.sort_by(|a, b| b.last_send.cmp(&a.last_send).then_with(|| a.name.cmp(&b.name)));
+    // Only chats that can receive feedback: local Claude or Codex.
+    let chats: Vec<Value> = list
+        .into_iter()
+        .filter(|s| s.host_id.is_none() && matches!(s.provider.as_str(), "claude" | "codex"))
+        .take(300)
+        .map(|s| {
+            let label = if s.display_name.trim().is_empty() { s.name.clone() } else { s.display_name.clone() };
+            let company = s.company_id.and_then(|id| companies.get(&id).cloned());
+            json!({"session":s.name,"label":label,"company":company,"last_send":s.last_send})
+        })
+        .collect();
+    Ok(success(json!({"default":binding.session,"chats":chats})))
 }
 async fn feedback_status(
     State(state): State<AppState>,
@@ -1216,14 +1273,15 @@ pub async fn tick(state: &AppState) -> Result<(), AppError> {
             .await?;
             continue;
         }
-        if let Err(e) = validate_delivery_workspace(state, &binding.session, &f).await {
+        let target = f.session.clone().unwrap_or_else(|| binding.session.clone());
+        if let Err(e) = validate_delivery_workspace(state, &target, &f).await {
             store::transition(&state.pool, &f.id, "queued", "failed", Some(&e.to_string())).await?;
             continue;
         }
         if !store::transition(&state.pool, &f.id, "queued", "sending", None).await? {
             continue;
         }
-        match send_feedback_text(state, &binding.session, &f.prompt, &f.id).await {
+        match send_feedback_text(state, &target, &f.prompt, &f.id).await {
             Ok(()) => {
                 store::transition(&state.pool, &f.id, "sending", "sent", None).await?;
             }
@@ -1541,6 +1599,32 @@ mod tests {
             Some(feedback("simple-1", "https://anything.example/page"))).await;
         assert_eq!(status, StatusCode::OK, "{f}");
         assert_eq!(f["data"]["session"], "agent");
+        // The owner can pick another chat in the extension: it lists the live
+        // chats, and feedback goes to the picked one (its own workspace, its
+        // own delivery), never to an archived or unknown chat.
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        db::sessions::insert_minimal(&state.pool, "other", dir.join("other").to_str().unwrap(), "claude").await.unwrap();
+        db::sessions::insert_minimal(&state.pool, "plain-shell", dir.join("other").to_str().unwrap(), "shell").await.unwrap();
+        let (status, chats) = request(&app, Method::GET, "/api/browser/agents", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{chats}");
+        assert_eq!(chats["data"]["default"], "agent");
+        let names: Vec<&str> = chats["data"]["chats"].as_array().unwrap().iter().map(|c| c["session"].as_str().unwrap()).collect();
+        assert!(names.contains(&"agent") && names.contains(&"other"), "{names:?}");
+        assert!(!names.contains(&"plain-shell"), "a shell cannot receive feedback: {names:?}");
+        let mut picked = feedback("simple-3", "https://anything.example/page");
+        picked["session"] = json!("other");
+        let (status, f) = request(&app, Method::POST, "/api/browser/feedback", Some(&token), Some(picked.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{f}");
+        assert_eq!(f["data"]["session"], "other");
+        let row = store::get(&state.pool, f["data"]["id"].as_str().unwrap()).await.unwrap().unwrap();
+        assert_eq!(row.session.as_deref(), Some("other"));
+        assert!(row.artifact_dir.contains("/other/.supermux/"), "{}", row.artifact_dir);
+        let (status, again) = request(&app, Method::POST, "/api/browser/feedback", Some(&token), Some(picked)).await;
+        assert_eq!((status, &again["data"]["session"]), (StatusCode::OK, &json!("other")), "a retry keeps its chat");
+        let mut gone = feedback("simple-4", "https://anything.example/page");
+        gone["session"] = json!("nobody");
+        let (status, _) = request(&app, Method::POST, "/api/browser/feedback", Some(&token), Some(gone)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         // The owner sees the Chrome and can disconnect it.
         let (status, list) = request(&app, Method::GET, "/api/browser/connections", Some(TOKEN), None).await;
         assert_eq!(status, StatusCode::OK, "{list}");

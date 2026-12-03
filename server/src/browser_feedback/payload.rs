@@ -102,6 +102,9 @@ pub struct Payload {
     pub annotated_screenshot: Option<Image>,
     #[serde(default)]
     pub crops: Vec<Crop>,
+    /// "All my agents" only: the chat to send to instead of the connection's own.
+    #[serde(default)]
+    pub session: Option<String>,
 }
 pub struct Validated {
     pub screenshot: Vec<u8>,

@@ -118,29 +118,35 @@ fn plan_browser(argv: &[String], session: &str) -> Result<Call> {
         _ => {}
     }
     // "All my agents": pick up a tab of the owner's Chrome, or open one.
+    let tab_call = |args: Value| Call {
+        path: "/api/hook/browser/tool",
+        body: json!({"session":session,"tool":"tab","args":args}),
+    };
+    let pick = |what: &str| match what.parse::<i64>() {
+        Ok(id) => json!({"tab_id":id}),
+        Err(_) => json!({"match":what}),
+    };
     match (argv.first().map(String::as_str), argv.len()) {
-        (Some("open"), 2) => {
-            return Ok(Call {
-                path: "/api/hook/browser/tool",
-                body: json!({"session":session,"tool":"tab","args":{"url":argv[1]}}),
-            });
+        (Some("open"), 2) => return Ok(tab_call(json!({"url":argv[1]}))),
+        (Some("open"), 3) if argv[1] == "--front" => {
+            return Ok(tab_call(json!({"url":argv[2],"active":true})));
         }
-        (Some("use"), 2) => {
-            let args = match argv[1].parse::<i64>() {
-                Ok(id) => json!({"tab_id":id}),
-                Err(_) => json!({"match":argv[1]}),
-            };
-            return Ok(Call {
-                path: "/api/hook/browser/tool",
-                body: json!({"session":session,"tool":"tab","args":args}),
-            });
+        (Some("use"), 2) => return Ok(tab_call(pick(&argv[1]))),
+        (Some("front"), 2) => {
+            let mut args = pick(&argv[1]);
+            args["active"] = json!(true);
+            return Ok(tab_call(args));
         }
-        (Some("open" | "use"), _) => {
-            return Err(anyhow!("usage: supermux-browser use <tab_id|host|part of URL> | open <url>"));
+        (Some("close"), 2) => {
+            let id = argv[1].parse::<i64>().map_err(|_| anyhow!("usage: supermux-browser close <tab_id>"))?;
+            return Ok(tab_call(json!({"tab_id":id,"close":true})));
+        }
+        (Some("open" | "use" | "front" | "close"), _) => {
+            return Err(anyhow!("usage: supermux-browser use <tab_id|host|part of URL> | front <tab_id|host> | open [--front] <url> | close <tab_id>"));
         }
         _ => {}
     }
-    let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | use <tab_id|host> | open <url> | tabs | type <tab> <selector> <text> | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
+    let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | use <tab_id|host> | front <tab_id|host> | open [--front] <url> | close <tab_id> | tabs | type <tab> <selector> <text> | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
     args.as_object_mut().unwrap().remove("session");
     Ok(Call {
         path: "/api/hook/browser/tool",
@@ -679,6 +685,13 @@ mod tests {
         let open = plan("supermux-browser", &args(&["open", "https://ads.google.com/"]), "alpha").unwrap();
         assert_eq!(open.body["args"], json!({"url":"https://ads.google.com/"}));
         assert!(plan("supermux-browser", &args(&["use"]), "alpha").is_err());
+        let front = plan("supermux-browser", &args(&["front", "42"]), "alpha").unwrap();
+        assert_eq!(front.body["args"], json!({"tab_id":42,"active":true}));
+        let close = plan("supermux-browser", &args(&["close", "42"]), "alpha").unwrap();
+        assert_eq!(close.body["args"], json!({"tab_id":42,"close":true}));
+        let opened = plan("supermux-browser", &args(&["open", "--front", "https://ads.google.com/"]), "alpha").unwrap();
+        assert_eq!(opened.body["args"], json!({"url":"https://ads.google.com/","active":true}));
+        assert!(plan("supermux-browser", &args(&["close", "ads.google.com"]), "alpha").is_err());
     }
 
     #[test]

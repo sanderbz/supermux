@@ -1,1 +1,68 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect · Supermux</title><link rel="stylesheet" href="options.css"></head><body><main><div class="brand"><img class="mark" src="logo.svg" alt=""> Supermux</div><section><h1>Connect to Supermux</h1><p class="intro">In Supermux, open <strong>Chrome</strong> in any chat. Enter the address and code it shows. Then all your agents can use this Chrome. They never use banks, payments, government or password managers. Stop on a tab ends control there.</p><ul id="servers" class="servers"></ul><form id="connect"><label for="server">Address</label><input id="server" type="url" placeholder="https://your-machine.tailnet.ts.net" required autocomplete="url"><label for="code">Code</label><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000000" required><button id="connect-button" type="submit">Connect</button></form><p id="status" role="status" aria-live="polite"></p></section></main><script src="options.js" type="module"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Supermux · Connect</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<main>
+  <header class="brand"><img class="mark" src="logo.svg" alt=""><span>Supermux</span><span id="version" class="version"></span></header>
+
+  <section id="hero" class="hero" data-state="loading">
+    <div class="badge" aria-hidden="true">
+      <svg viewBox="0 0 52 52"><circle class="ring" cx="26" cy="26" r="23"/><path class="tick" d="M16 27.5l6.5 6.5L37 19"/><path class="bang" d="M26 15v14M26 36.5v.5"/><path class="plug" d="M20 15v7M32 15v7M16 22h20v6a10 10 0 0 1-20 0zM26 38v4"/></svg>
+    </div>
+    <div class="hero-text" aria-live="polite">
+      <h1 id="headline">Loading…</h1>
+      <p id="subline" class="lede"></p>
+    </div>
+  </section>
+
+  <ol id="steps" class="steps" hidden>
+    <li><strong>Open Supermux</strong><span>In any chat, tap <b>Chrome</b>.</span></li>
+    <li><strong>Copy the address and code</strong><span>A code works once, for 10 minutes.</span></li>
+    <li><strong>Paste them below</strong><span>Click Connect. You only do this once.</span></li>
+  </ol>
+
+  <ul id="servers" class="machines" aria-label="Connected Supermux servers" hidden></ul>
+
+  <button id="add" class="add" type="button" hidden><span class="plus" aria-hidden="true">+</span>Connect another Supermux</button>
+
+  <form id="connect" class="connect" novalidate hidden>
+    <div id="form-head" class="form-head" hidden>
+      <h2>Connect another Supermux</h2>
+      <p>Each Supermux has its own address and code, for example your Strato server. Open <b>Chrome</b> in a chat there.</p>
+    </div>
+    <label for="server">Address</label>
+    <input id="server" type="url" placeholder="https://your-machine.tailnet.ts.net" autocomplete="url" spellcheck="false" aria-describedby="server-error">
+    <p id="server-error" class="field-error" hidden></p>
+    <label for="code">Code</label>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="123 456" aria-describedby="code-error">
+    <p id="code-error" class="field-error" hidden></p>
+    <div class="form-actions">
+      <button id="connect-button" class="primary" type="submit"><span class="spinner" aria-hidden="true"></span><span class="label">Connect</span></button>
+      <button id="cancel" class="quiet" type="button" hidden>Cancel</button>
+    </div>
+    <p id="status" class="form-error" role="alert" hidden></p>
+  </form>
+
+  <section class="rules" aria-label="What agents can do">
+    <div>
+      <h3>Agents can</h3>
+      <ul><li>Open tabs and read pages</li><li>Click, type and fill in forms</li><li>Work in sites you are signed in to</li></ul>
+    </div>
+    <div>
+      <h3>Agents never</h3>
+      <ul><li>Open banks, payments or government sites</li><li>Open sign-in pages or password managers</li><li>Read password fields</li></ul>
+    </div>
+    <div>
+      <h3>You stay in charge</h3>
+      <ul><li>Chrome shows a bar on every tab an agent uses</li><li>Stop in the Supermux menu ends it on that tab</li><li>Disconnect here ends it everywhere</li></ul>
+    </div>
+  </section>
+</main>
+<script src="options.js" type="module"></script>
+</body>
+</html>

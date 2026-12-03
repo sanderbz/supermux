@@ -13,9 +13,40 @@ const controls=createControlService({chrome,getConfig:config,getAgents:agentAcce
 // the code receives it).
 async function agentsDefault(){const [server,a]=Object.entries(await agentAccess())[0]||[];return server&&a?.token?{server,...a}:null;}
 async function connectionFor(site){
- const c=await config();if(c?.bindings?.[site])return publicConnection(c,site);
+ const c=await config(),all=await agentAccess(),can_pick=Object.keys(all).length>0;
+ const pick=await recipientFor(site,c,all);
+ const several=Object.keys(all).length>1;
+ if(pick)return {origin:pick.server,site,control_enabled:controls.supported,paired:true,session:pick.session,session_label:(pick.label||pick.session)+(several?' · '+hostName(pick.server):''),scope:'all',agents:'all',expires_at:null,can_pick,picked:pick.explicit};
+ if(c?.bindings?.[site])return {...publicConnection(c,site),can_pick};
  const a=await agentsDefault();
- return a?{origin:a.server,site,control_enabled:controls.supported,paired:true,session:a.session,session_label:a.session_label||'your agents',scope:'all',agents:'all',expires_at:null}:publicConnection(c,site);
+ return a?{origin:a.server,site,control_enabled:controls.supported,paired:true,session:a.session,session_label:(a.session_label||'your agents')+(several?' · '+hostName(a.server):''),scope:'all',agents:'all',expires_at:null,can_pick}:publicConnection(c,site);
+}
+// Who feedback from a website goes to, picked in the annotation bar: the chat
+// picked for this website; else the website's own (older) pairing; else the
+// chat picked last on any website; else the chat that showed the code.
+// A pick is {server, session, label}; it only counts while that server is
+// still connected for all agents.
+async function recipientPicks(){return (await storage.get('feedbackRecipients')).feedbackRecipients||{sites:{}};}
+async function recipientFor(site,c,all){
+ const picks=await recipientPicks(),usable=p=>p&&typeof p.session==='string'&&all[p.server]?.token?p:null;
+ const own=usable(picks.sites?.[site]);if(own)return {...own,explicit:true};
+ if(c?.bindings?.[site])return null;
+ const last=usable(picks.last);return last?{...last,explicit:false}:null;
+}
+const hostName=url=>{const h=url.replace(/^https?:\/\//,'').replace(/:\d+$/,'');return /^[\d.]+$|^localhost$/.test(h)?url.replace(/^https?:\/\//,''):h.split('.')[0];};
+let chatCache={at:0,data:null};
+async function recipientList(site){
+ const all=await agentAccess(),live=hubs.status();
+ if(!chatCache.data||Date.now()-chatCache.at>30000){
+  const servers=await Promise.all(Object.entries(all).map(async([server,a])=>{
+   const own={session:a.session,label:a.session_label||a.session,company:null};
+   try{const d=await api(server,'/api/browser/agents',a.token);return {server,name:hostName(server),connected:!!live[server]?.connected,chats:(Array.isArray(d?.chats)?d.chats:[own]).slice(0,300).map(x=>({session:String(x.session),label:String(x.label||x.session),company:x.company?String(x.company):null}))};}
+   catch{return {server,name:hostName(server),connected:!!live[server]?.connected,chats:[own],error:'Update Supermux on this server to pick another chat.'};}
+  }));
+  chatCache={at:Date.now(),data:servers};
+ }
+ const current=await connectionFor(site);
+ return {servers:chatCache.data,current:{server:current?.origin,session:current?.session}};
 }
 // A saved feedback attempt still has the connection it was made with.
 async function attemptCurrent(saved,c){
@@ -179,11 +210,14 @@ async function feedbackAuthority(tab,payload){
    if(saved.site!==site||saved.hash!==hash||!await attemptCurrent(saved,c)||!saved.binding?.token)throw new Error('This feedback belongs to an earlier connection. Capture again to create a new send.');
    return saved;
   }
-  const binding=c?.bindings?.[site],agents=binding?null:await agentsDefault();
+  const access=await agentAccess(),pick=await recipientFor(site,c,access);
+  const binding=pick?null:c?.bindings?.[site],agents=pick?{server:pick.server,...access[pick.server]}:binding?null:await agentsDefault();
   if(!binding&&!agents)throw new Error('Connect Supermux first: open the extension settings and enter your Supermux address and code.');
+  // A picked chat other than the connection's own is named in the send.
+  const recipient=pick&&pick.session!==agents.session?pick.session:null;
   if(Object.keys(all).length>=2048)throw new Error('Browser feedback recovery storage is full. Your draft is saved; no new send was started.');
   const authority=binding?{origin:c.origin,epoch:c.epoch||'',site,hash,binding:{...publicBinding(binding),token:binding.token},at:Date.now()}
-   :{origin:agents.server,epoch:'agents',site,hash,binding:{id:agents.id,origin:agents.origin,session:agents.session,session_label:agents.session_label,scope:'all',token:agents.token},at:Date.now()};
+   :{origin:agents.server,epoch:'agents',site,hash,recipient,binding:{id:agents.id,origin:agents.origin,session:recipient||agents.session,session_label:recipient?pick.label||recipient:agents.session_label,scope:'all',token:agents.token},at:Date.now()};
   const next={...all,[payload.client_id]:authority};
   if(byteSize(next)>4*1024*1024)throw new Error('Browser feedback recovery storage is full. Your draft is saved.');
   await storage.set({feedbackAttempts:next});return authority;
@@ -197,7 +231,7 @@ async function agentsHandle(message){
  const {type}=message;
  if(type==='agents.status'){
   const [all,{agentPending:pending={}},live,c]=[await agentAccess(),await storage.get('agentPending'),hubs.status(),await config()];
-  return {default_server:c?.origin||'',servers:Object.entries(all).map(([server,a])=>({server,label:a.session_label||'',connected:!!live[server]?.connected,since:live[server]?.since||null,error:live[server]?.error||''})),
+  return {default_server:c?.origin||'',servers:Object.entries(all).map(([server,a])=>({server,label:a.session_label||'',at:a.at||null,connected:!!live[server]?.connected,since:live[server]?.since||null,error:live[server]?.error||''})),
    pending:[]};
  }
  const server=endpointOrigin(message.server||'');
@@ -211,7 +245,7 @@ async function agentsHandle(message){
   try{b=await api(server,'/api/browser/connect',null,{code});}
   catch(e){if([404,405].includes(e.status))throw new Error('This Supermux server is too old for this extension. Update Supermux first.');throw e;}
   if(b?.agents!=='all'||b.scope!=='all'||typeof b.id!=='string'||typeof b.origin!=='string'||typeof b.token!=='string'||b.token.length<32)throw new Error('The server returned an unexpected connection.');
-  await agentsMutate((all,pending)=>{all[server]={id:b.id,token:b.token,origin:b.origin,session:b.session,session_label:b.session_label||b.session||''};delete pending[server];});
+  await agentsMutate((all,pending)=>{all[server]={id:b.id,token:b.token,origin:b.origin,session:b.session,session_label:b.session_label||b.session||'',at:Date.now()};delete pending[server];});
   await hubs.sync();
   return {connected:true};
  }
@@ -305,12 +339,20 @@ async function handle(message,sender){
  }
  if(type==='draft.clear'){const key=await draftKey(tab.url);await drafts(()=>storage.remove(key));return true;}
  if(type==='settings.open'){await openSettings(tab);return true;}
+ if(type==='recipients.list')return recipientList(new URL(tab.url).origin);
+ if(type==='recipient.set'){
+  const site=new URL(tab.url).origin,all=await agentAccess(),server=String(message.server||''),session=String(message.session||'');
+  if(!all[server]?.token||!/^[^\x00-\x1f]{1,100}$/.test(session))throw new Error('That chat is not available. Open the list again.');
+  const pick={server,session,label:String(message.label||session).slice(0,120)};
+  await trusted(async()=>{const picks=await recipientPicks();const sites={...(picks.sites||{}),[site]:pick};const keys=Object.keys(sites);if(keys.length>500)delete sites[keys[0]];await storage.set({feedbackRecipients:{sites,last:pick}});});
+  return {connection:await connectionFor(site)};
+ }
  if(type==='capture') return await capture(tab);
  if(type==='feedback.submit'){
   const payload=validateFeedback(message.payload);
   if(payload.url!==safeUrl(tab.url)) throw new Error('The page changed. Capture the current page again.');
   const authority=await feedbackAuthority(tab,payload);
-  const receipt=await api(authority.origin,'/api/browser/feedback',authority.binding.token,payload);
+  const receipt=await api(authority.origin,'/api/browser/feedback',authority.binding.token,authority.recipient?{...payload,session:authority.recipient}:payload);
   await rememberReceipt(payload.client_id,receipt);
   const key=await draftKey(tab.url);await drafts(()=>storage.remove(key));return receiptTarget(receipt,authority);
  }
