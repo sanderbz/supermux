@@ -574,10 +574,22 @@ describe('the chat-header model chip', () => {
     expect(out).toContain('flex min-w-0 flex-1 flex-col justify-center')
   })
 
-  test('display only — nothing on it acts', () => {
+  test('display only without onPickModel — nothing on it acts', () => {
     const chip = chipOf(pill(session({ live_model: FABLE })))!
     expect(chip).not.toContain('<button')
     expect(chip).not.toContain('aria-haspopup')
+  })
+
+  test('with onPickModel it is a menu button, same words, closed at rest', () => {
+    const out = renderToStaticMarkup(
+      <SessionHeaderPill name={FOCUS} session={session({ live_model: FABLE })} onPickModel={() => {}} />,
+    )
+    const btn = out.match(/<button[^>]*data-testid="chat-header-model"[^>]*>.*?<\/button>/)?.[0]
+    expect(btn).toBeDefined()
+    expect(btn).toContain('aria-haspopup="menu"')
+    expect(btn).toContain('aria-expanded="false"')
+    expect(text(btn!)).toBe('Fable 5.2')
+    expect(out).not.toContain('chat-header-model-menu')
   })
 
   test('unknown model → no chip, and the launch-line model is never used instead', () => {

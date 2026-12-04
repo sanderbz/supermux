@@ -13,11 +13,12 @@
 //                       pty nobody is looking at?
 //   3. `fuzzyScore` / `rankEntities` — the client-side filter the popover uses.
 //
-// One TYPE-ONLY import and nothing else (the chat modules' resolution rule:
-// relative-only, and nothing that reaches `window`). `EntityRow` moved to
-// `lib/entity.ts` in fase B3 so four surfaces could agree on it; the import is
-// fully erased, so this file still has no runtime dependency at all.
+// Relative, pure imports only (the chat modules' resolution rule: nothing
+// with `@/` paths and nothing that reaches `window`). `EntityRow` moved to
+// `lib/entity.ts` in fase B3 so four surfaces could agree on it (type-only);
+// `MODEL_FAMILIES` comes from the import-free `lib/model-name.ts`.
 import type { EntityRow } from '../../lib/entity'
+import { MODEL_FAMILIES } from '../../lib/model-name'
 
 // ── 1. The trigger ──────────────────────────────────────────────────────────
 
@@ -189,6 +190,20 @@ export function slashName(text: string): string | null {
 }
 
 /**
+ * `/model <alias>` with one of the four family aliases — the one `/model` form
+ * that opens NO picker: Claude Code switches, prints `Set model to …` and is
+ * back at its prompt. (It also saves the alias as the default for new
+ * sessions; that is Claude Code's behaviour and this does not fight it.)
+ * Returns the alias, or null for anything else (bare `/model` still opens the
+ * picker and stays refused).
+ */
+export function modelSwitchAlias(text: string): string | null {
+  const m = /^\/model\s+([a-z]+)$/i.exec(text.trim())
+  const alias = m?.[1]?.toLowerCase()
+  return alias && (MODEL_FAMILIES as readonly string[]).includes(alias) ? alias : null
+}
+
+/**
  * What may be done with this draft.
  *
  *   'pass'    → send it; the TUI runs it and prints the result into the
@@ -210,6 +225,7 @@ export function slashName(text: string): string | null {
 export function classifySlash(text: string): SlashClass {
   const cmd = slashName(text)
   if (cmd === null) return 'pass'
+  if (modelSwitchAlias(text)) return 'pass'
   if ((PICKER_OPENING as readonly string[]).includes(cmd)) return 'picker'
   if ((PASS_THROUGH as readonly string[]).includes(cmd)) return 'pass'
   // The order matters: verified first, then the namespace. A built-in that is

@@ -50,7 +50,7 @@ import { modeChipLabel } from '../focus-mode/mode-labels'
 // and it is where the permission-mode switcher lives (relocated in 6905fe0).
 import { useAgentToolsSheet } from '../../stores/claude-tools-store'
 import { usageTitle, worstWindow } from '../../lib/rate-limits'
-import { modelFamilyLabel, shortModelName } from '../../lib/model-name'
+import { familyLabel, MODEL_FAMILIES, modelFamily, modelFamilyLabel, shortModelName, type ModelFamily } from '../../lib/model-name'
 import { StatusDot } from '../session-tile/status-dot'
 import type { TileSession } from '../session-tile/types'
 
@@ -352,6 +352,12 @@ export interface SessionHeaderPillProps {
    * Omitted (desktop seam, benches) → the name stays the inert span it was.
    */
   onTitleClick?: () => void
+  /**
+   * Switch the main agent's model (`/model <alias>`, sent by the caller through
+   * the composer's gated plane). When set, the model chip is a small menu;
+   * omitted (benches, the desktop seam) → the chip stays a label.
+   */
+  onPickModel?: (alias: ModelFamily) => void
   className?: string
 }
 
@@ -368,6 +374,7 @@ export function SessionHeaderPill({
   tailError = false,
   workflow,
   onTitleClick,
+  onPickModel,
   className,
 }: SessionHeaderPillProps) {
   const phone = surface === 'phone'
@@ -549,7 +556,7 @@ export function SessionHeaderPill({
                 </span>
               )}
               {phoneModel && (
-                <ModelChip session={session} phone />
+                <ModelChip session={session} phone onPick={onPickModel} />
               )}
               </div>
               {/* The app's status affordance, not a lookalike — which is how the
@@ -566,7 +573,7 @@ export function SessionHeaderPill({
                   fact the user changes per task, and the one Claude Code hides
                   until a statusline is drawn. See `ModelChip`. */}
               {!phone && (
-                <ModelChip session={session} phone={false} />
+                <ModelChip session={session} phone={false} onPick={onPickModel} />
               )}
               {/* THE UNRECOVERED AGENT ERROR, AS A LEGIBLE CHIP — not a bare dot.
                   `session.error` is the durable `StopFailure` field the roster,
@@ -673,28 +680,153 @@ function modelChipShows(session: TileSession | null): boolean {
 }
 
 /**
- * The model chip — `Opus 5.5` on the desktop, `Opus` on the phone. Display
- * only: it says which model the MAIN agent is on, and nothing on it acts.
+ * The model chip — `Opus 5.5` on the desktop, `Opus` on the phone. It says
+ * which model the MAIN agent is on. With `onPick` it is also a small menu of
+ * the four `/model` aliases; a pick sends `/model <alias>` and the chip moves
+ * only when Claude Code reports the new model (statusline or transcript), so
+ * it never claims a switch that did not happen. Picks are offered only while
+ * the agent is at its prompt (idle, or stopped on an error such as a rate
+ * limit — the moment you most want another model): mid-turn the command would
+ * queue behind the turn.
  */
-function ModelChip({ session, phone }: { session: TileSession | null; phone: boolean }) {
+function ModelChip({
+  session,
+  phone,
+  onPick,
+}: {
+  session: TileSession | null
+  phone: boolean
+  onPick?: (alias: ModelFamily) => void
+}) {
+  const [open, setOpen] = React.useState(false)
+  const rootRef = React.useRef<HTMLSpanElement>(null)
+  const buttonRef = React.useRef<HTMLButtonElement>(null)
+  const menuRef = React.useRef<HTMLDivElement>(null)
+  const close = React.useCallback((refocus: boolean) => {
+    setOpen(false)
+    if (refocus) buttonRef.current?.focus()
+  }, [])
+  React.useEffect(() => {
+    if (!open) return
+    // The menu contract: focus lands on the first row you can pick (or on the
+    // menu itself when none can be picked, so the note is read).
+    const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)')
+    ;(first ?? menuRef.current)?.focus()
+    const onDown = (e: PointerEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) close(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        close(true)
+      }
+    }
+    document.addEventListener('pointerdown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open, close])
+  // Up/Down/Home/End between the rows that can be picked.
+  const onMenuKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const rows = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)') ?? [],
+    )
+    if (rows.length === 0) return
+    const at = rows.indexOf(document.activeElement as HTMLButtonElement)
+    const to =
+      e.key === 'ArrowDown' ? (at + 1) % rows.length
+      : e.key === 'ArrowUp' ? (at - 1 + rows.length) % rows.length
+      : e.key === 'Home' ? 0
+      : e.key === 'End' ? rows.length - 1
+      : null
+    if (to == null) return
+    e.preventDefault()
+    rows[to]?.focus()
+  }
+
   if (!modelChipShows(session)) return null
   const live = session?.live_model ?? null
   const full = shortModelName(live)
   const shown = phone ? modelFamilyLabel(live) : full
+  const chipClass = cn(
+    'inline-flex flex-none items-center whitespace-nowrap text-[11.5px] font-medium leading-[16px] tracking-[0.1px] text-ink-2',
+    phone
+      // The subtitle under the name: no pill.
+      ? 'self-start'
+      : 'rounded-full border-[0.5px] border-hairline-soft bg-fill-soft px-2 py-[3px]',
+  )
+  if (!onPick) {
+    return (
+      <span data-testid="chat-header-model" title={live?.display_name} aria-label={`Model: ${full}`} className={chipClass}>
+        {shown}
+      </span>
+    )
+  }
+  const current = modelFamily(live)
+  const idle = session?.status === 'idle' || session?.status === 'error'
   return (
-    <span
-      data-testid="chat-header-model"
-      title={live?.display_name}
-      aria-label={`Model: ${full}`}
-      className={cn(
-        'inline-flex flex-none items-center whitespace-nowrap text-[11.5px] font-medium leading-[16px] tracking-[0.1px] text-ink-2',
-        phone
-          // The subtitle under the name: no pill.
-          ? 'self-start'
-          : 'rounded-full border-[0.5px] border-hairline-soft bg-fill-soft px-2 py-[3px]',
+    // `flex`, not the default inline/block: a block wrapper takes the inherited
+    // 24px line box and drops the 16px chip to its baseline, which made the
+    // phone's name-over-model column 8px taller than the 24 + 16 it was.
+    <span ref={rootRef} className={cn('relative flex flex-none', phone && 'self-start')}>
+      <button
+        ref={buttonRef}
+        type="button"
+        data-testid="chat-header-model"
+        title={live?.display_name}
+        aria-label={`Model: ${full} — change`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className={cn(
+          chipClass,
+          'gap-0.5 outline-none transition-opacity active:opacity-60 focus-visible:ring-2 focus-visible:ring-ring',
+        )}
+      >
+        {shown}
+        <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+      {open && (
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label="Switch model"
+          data-testid="chat-header-model-menu"
+          tabIndex={-1}
+          onKeyDown={onMenuKey}
+          // `bg-popover`, the app's dropdown fill: `bg-surface` is the glass
+          // the phone header card is made of, and the transcript showed through.
+          className="absolute left-0 top-full z-[70] mt-1.5 min-w-[150px] rounded-xl outline-none border-[0.5px] border-hairline bg-popover p-1 text-popover-foreground shadow-lg"
+        >
+          {MODEL_FAMILIES.map((fam) => (
+            <button
+              key={fam}
+              type="button"
+              role="menuitemradio"
+              aria-checked={fam === current}
+              disabled={!idle || fam === current}
+              onClick={() => {
+                close(true)
+                onPick(fam)
+              }}
+              className={cn(
+                'flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-ink',
+                'outline-none hover:bg-fill-soft focus-visible:bg-fill-soft disabled:opacity-50 disabled:hover:bg-transparent',
+              )}
+            >
+              <span>{familyLabel(fam)}</span>
+              {fam === current && <span aria-hidden="true">✓</span>}
+            </button>
+          ))}
+          <p className="px-2.5 pb-1 pt-1.5 text-[11px] leading-[14px] text-ink-3">
+            {idle ? 'Sends /model — also the default for new sessions.' : 'Available when the agent is at its prompt.'}
+          </p>
+        </div>
       )}
-    >
-      {shown}
     </span>
   )
 }

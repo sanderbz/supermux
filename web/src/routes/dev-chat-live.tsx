@@ -403,6 +403,7 @@ function BenchComposer({
     notice: spec?.notice ?? null,
     dismissNotice: noop,
     submit: noop,
+    runCommand: async () => false,
     stop: noop,
     insert: noop,
     // The send control's hand-off relabel (fase B4 T4.4) — derived from the
