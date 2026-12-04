@@ -81,7 +81,7 @@ constant_time_eq = "0.4"                                 # auth token compare
 # transitively (jwt-simple/openssl pull them) — promoting to direct deps adds 0
 # crates to the lockfile.
 serde_yaml_ng = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 hmac = "0.12"
 
 # ── web push (VAPID + RFC8291 http-ece) ──
