@@ -274,6 +274,8 @@ fn protected_router(state: AppState) -> Router {
         // gate as the rest of /api — auto-update is admin-equivalent. P3d
         // owner/admin-only.
         .merge(updates::router_for(state.clone()).route_layer(from_fn(require_admin_mw)))
+        // Restart this Mac or supermux-server from the app — owner/admin only.
+        .merge(crate::host_power::router_for(state.clone()).route_layer(from_fn(require_admin_mw)))
         // `GET /api/capabilities` — build identity + feature list + limits. Owner
         // AND members (it is on the member allowlist): a client gates features on
         // it before it knows which role it has. No I/O, nothing company-specific.
