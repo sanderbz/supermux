@@ -21,6 +21,7 @@ import { readFileSync } from 'node:fs'
 import {
   classifySlash,
   isBuiltin,
+  modelSwitchAlias,
   PASS_THROUGH,
   PICKER_OPENING,
   readTrigger,
@@ -161,7 +162,21 @@ describe('classifySlash — what may be sent', () => {
 
   test('every picker-opening command is refused', () => {
     for (const cmd of PICKER_OPENING) expect(classifySlash(cmd)).toBe('picker')
-    expect(classifySlash('/model opus')).toBe('picker')
+    // Anything but a bare family alias still opens the picker (or is a typo
+    // Claude Code would answer with one), so it stays refused.
+    expect(classifySlash('/model claude-opus-5-5')).toBe('picker')
+    expect(classifySlash('/model opus please')).toBe('picker')
+    expect(classifySlash('/modelopus')).toBe('unknown')
+  })
+
+  test('/model with a family alias switches without a picker — it may be sent', () => {
+    for (const fam of ['opus', 'fable', 'sonnet', 'haiku']) {
+      expect(classifySlash(`/model ${fam}`)).toBe('pass')
+      expect(modelSwitchAlias(`/model ${fam}`)).toBe(fam)
+    }
+    expect(classifySlash('  /MODEL Sonnet  ')).toBe('pass')
+    expect(modelSwitchAlias('/model')).toBeNull()
+    expect(modelSwitchAlias('/model gpt')).toBeNull()
   })
 
   test('a project or skill command is unknown — pass-through WITH a note', () => {

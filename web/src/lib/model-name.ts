@@ -23,6 +23,9 @@ export interface LiveModelLike {
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
+/** `opus` → `Opus`: a family's own label (the model menu's rows). */
+export const familyLabel = (fam: ModelFamily): string => cap(fam)
+
 /** The family a model belongs to, or `null` for one the picker does not offer
  *  (a pinned third-party id, a future family). Read off the id first — it is
  *  the stable half — then the display name. */

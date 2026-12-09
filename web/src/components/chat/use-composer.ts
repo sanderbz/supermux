@@ -434,6 +434,9 @@ export interface ComposerHandle {
   notice: ComposerNotice | null
   dismissNotice: () => void
   submit: () => void
+  /** Send a command from a control (not the draft) through the same slash +
+   *  peek gates; refusals land on the composer banner. Resolves `true` if sent. */
+  runCommand: (text: string) => Promise<boolean>
   stop: () => void
   /**
    * Take the terminal's unsent draft (the `tui-draft` refusal) INTO this box and
@@ -711,6 +714,50 @@ export function useComposer({
     })()
   }, [askReply, dialogCard, formCard, getOutgoingPrefix, handoff, input, name, onSent, peek, readIntent])
 
+  // A COMMAND FROM A CONTROL, NOT FROM THE BOX (the header's model chip). It
+  // goes through the same gates a typed send does — the slash gate, the ask
+  // card and the peek — and refuses on the same banner, but it never reads or
+  // clears the draft: whatever the user is writing stays where it is. It is
+  // STRICTER than a typed send in one place: a send the gate would let through
+  // with a warning (an unverified terminal draft) is refused, because a
+  // command pasted onto half a sentence is a prompt, not a command.
+  const runCommand = React.useCallback(
+    async (text: string): Promise<boolean> => {
+      if (sendingRef.current) return false
+      const slash = classifySlash(text)
+      if (slash === 'picker' || slash === 'unverified') {
+        setNotice({
+          kind: slash === 'picker' ? 'slash-picker' : 'slash-unverified',
+          detail: slashName(text) ?? undefined,
+        })
+        return false
+      }
+      if (askReply) {
+        setNotice({ kind: 'ask-card' })
+        return false
+      }
+      sendingRef.current = true
+      setSending(true)
+      setNotice(null)
+      try {
+        const gate = sendGate(peek ? await peek.refresh() : null, { dialogCard, formCard })
+        if (!gate.send || gate.notice) {
+          setNotice(gate.notice ?? null)
+          return false
+        }
+        await input.submit(text)
+        return true
+      } catch (err) {
+        if (!isInlineOwned(err)) setNotice({ kind: 'send-failed', detail: sendFailureNote(err) })
+        return false
+      } finally {
+        sendingRef.current = false
+        setSending(false)
+      }
+    },
+    [askReply, dialogCard, formCard, input, peek],
+  )
+
   // THE TERMINAL'S DRAFT, MOVED RATHER THAN REFUSED. The refusal is right — a
   // send would be pasted onto that half-typed sentence — but it left the user
   // nothing to do here except walk to the terminal. This is the walk: the
@@ -929,6 +976,7 @@ export function useComposer({
     notice,
     dismissNotice,
     submit,
+    runCommand,
     stop,
     adoptTerminalDraft: peek ? adoptTerminalDraft : undefined,
     insert,

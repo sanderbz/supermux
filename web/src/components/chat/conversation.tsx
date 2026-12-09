@@ -54,7 +54,7 @@ import { ChatLoadingSkeleton } from './chat-loading-skeleton'
 import { ComposerShell } from './composer-shell'
 import type { ChatItem } from './entries'
 import { buildTranscript } from './grouping'
-import { SessionHeaderPill, type HeaderWorkflow } from './header-pill'
+import { SessionHeaderPill, type HeaderWorkflow, type SessionHeaderPillProps } from './header-pill'
 import { BrowserPairingButton } from '../browser-feedback/browser-pairing'
 import { LiveLayer } from './live-layer'
 import type { NativeAskView } from './ask-cards'
@@ -310,6 +310,8 @@ export interface ChatConversationProps {
   /** Open this bot's details from the header NAME (mobile parity with the
    *  terminal chrome's `<FocusHeader onTitleClick>`). Omitted → inert name. */
   onTitleClick?: () => void
+  /** Switch the main agent's model from the header chip (see `SessionHeaderPill`). */
+  onPickModel?: SessionHeaderPillProps['onPickModel']
   /** The chat data plane has GIVEN UP (`ChatPresentation === 'offline'`, A6):
    *  greys the header presence dot so it stops reading as a live green "ready"
    *  next to the "Offline" chip. Composer gating is the panel's job (it owns the
@@ -399,6 +401,7 @@ export function ChatConversation({
   headerTrailing,
   headerStatus,
   onTitleClick,
+  onPickModel,
   offline = false,
   stat,
   scrollRef,
@@ -555,6 +558,7 @@ export function ChatConversation({
           // (mobile chat); on the desktop seam it is omitted and the name stays
           // the span it has always been.
           onTitleClick={onTitleClick}
+          onPickModel={onPickModel}
           offline={offline}
           workflow={workflow}
           // The live turn signal, straight from the chat plane: a running turn

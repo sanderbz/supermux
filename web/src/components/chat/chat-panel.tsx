@@ -631,6 +631,13 @@ export default function ChatPanel({
   // the keys their hooks use, so they share those caches instead of doubling
   // them (`use-commands.ts`, and the same 30s staleTime as the sessions list).
   const picker = composer.picker
+  // The header's model chip: `/model <alias>` through the composer's gated
+  // plane (slash gate + peek), so a refusal lands on the composer's banner.
+  const runCommand = composer.runCommand
+  const pickModel = React.useCallback(
+    (alias: string) => void runCommand(`/model ${alias}`),
+    [runCommand],
+  )
   const trackedFiles = useQuery<string[]>({
     queryKey: ['tracked-files', name],
     queryFn: () => sessionsApi.trackedFiles(name),
@@ -819,6 +826,7 @@ export default function ChatPanel({
       // bot's own is in flight right now.
       workflow={headerWorkflow}
       onTitleClick={onTitleClick}
+      onPickModel={pickModel}
       pinFor={pinFor}
       // The header's honesty half: an `offline` plane greys the presence dot so
       // it stops reading as a live green "ready" beside the "Offline" chip. Only
