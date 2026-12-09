@@ -344,9 +344,21 @@ PORT="${PORT:-$DEFAULT_PORT}"
 # Seconds to wait for /api/health after a (re)start, for the new build and for
 # a rollback alike.
 VERIFY_SECS="${SUPERMUX_DEPLOY_VERIFY_SECS:-90}"
+case "$VERIFY_SECS" in ''|*[!0-9]*) VERIFY_SECS=90 ;; esac
 
 health_ok() {
   curl -sf -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/api/health"
+}
+
+# wait_healthy — poll until the unit is active and /api/health answers, for at
+# most VERIFY_SECS wall-clock seconds (a hung health call counts against it).
+wait_healthy() {
+  local deadline=$(( $(date +%s) + VERIFY_SECS ))
+  while :; do
+    if systemctl is-active --quiet "$UNIT" && health_ok; then return 0; fi
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 1
+  done
 }
 
 # reachable_ok — the box is still reachable from the OUTSIDE (tailnet + SSH), not
@@ -549,12 +561,7 @@ rollback() {
   systemctl reset-failed "$UNIT" 2>/dev/null || true
   systemctl restart "$UNIT" || true
   # Same patience as the verify below: a slow start is not a dead one.
-  local back=0
-  for _ in $(seq 1 "$VERIFY_SECS"); do
-    if systemctl is-active --quiet "$UNIT" && health_ok; then back=1; break; fi
-    sleep 1
-  done
-  if [ "$back" = "1" ]; then
+  if wait_healthy; then
     log "rolled back: service is active + healthy again on :$PORT"
   else
     log "CRITICAL: rollback restart did not recover the service — investigate:"
@@ -565,12 +572,9 @@ rollback() {
 step verifying "Verifying the new build came up healthy."
 
 # Poll health while it binds + reconciles sessions. Under memory pressure a
-# healthy start took 25-35 s (Strato, 2026-11-30); 10 s rolled back a good build.
+# healthy start has taken 25-35 s; a 10 s window rolled back a good build.
 ok=0
-for _ in $(seq 1 "$VERIFY_SECS"); do
-  if systemctl is-active --quiet "$UNIT" && health_ok; then ok=1; break; fi
-  sleep 1
-done
+if wait_healthy; then ok=1; fi
 
 if [ "$ok" != "1" ]; then
   log "service not active+healthy after restart:"

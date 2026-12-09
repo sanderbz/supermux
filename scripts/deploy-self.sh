@@ -141,9 +141,10 @@ printf 'source_dir=%s\nsha=%s\nnonce=%s\n' "$ROOT" "$GIT_SHA" "$NONCE" \
 # lives in the persistent data dir, so the final result is still readable after.
 LOG="$REQ_DIR/log"
 STATUS="$REQ_DIR/status"
-# The runner builds first: a release build after a frontend change took about
-# 4 min on Strato (2026-11-30), so 180 s gave up while the deploy still ran.
+# The runner builds first: a release build after a frontend change can take
+# about 4 min, so a 180 s wait gave up while the deploy was still running.
 WAIT_SECS="${SUPERMUX_DEPLOY_WAIT_SECS:-900}"
+case "$WAIT_SECS" in ''|*[!0-9]*) WAIT_SECS=900 ;; esac
 DEADLINE=$(( $(date +%s) + WAIT_SECS ))
 
 log "waiting for the root runner (streaming $LOG; up to ${WAIT_SECS}s) …"
