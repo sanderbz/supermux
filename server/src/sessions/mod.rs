@@ -1354,9 +1354,10 @@ pub struct CreateInput {
     /// The company a new session is created into (migration 0032). Absent /
     /// null => a main bot (`company_id` NULL). When set, the create path keeps
     /// `dir` inside the company's `root_dir`: an explicit client-supplied `dir`
-    /// is honored only when it canonicalizes to a path inside `root_dir`, and
-    /// every other case (no dir, a dir outside the root, `..` traversal, a
-    /// symlink out of it) is forced to `root_dir/<name>/`, overriding and never
+    /// is honored only when it canonicalizes to a directory strictly below
+    /// `root_dir`, and every other case (no dir, the root itself, a dir outside
+    /// the root, `..` traversal, a symlink out of it) is forced to
+    /// `root_dir/<name>/`, overriding and never
     /// rejecting what the client sent.
     /// Membership is fixed at create — `ConfigInput` deliberately has no
     /// `company_id`, so `PATCH …/config` cannot reassign it.
@@ -1422,8 +1423,11 @@ pub const GUARD_QUIET_SECS: i64 = 7200;
 /// nonexistent dir, a non-directory, `..` traversal out of the root, a symlink
 /// pointing out of the root and an uncanonicalizable root all return `None`.
 ///
-/// A client dir equal to `root_dir` IS honored: it is inside the jail, and a
-/// bot working at the company root is a legitimate ask.
+/// A client dir equal to `root_dir` is NOT honored, only a directory strictly
+/// below it. A session's dir is what `move_company` renames when the bot moves
+/// to another company or to HQ, so a bot whose cwd is the company root would
+/// drag the whole company tree, every other bot's folder included, along with
+/// it. The owner can still point a bot at the root later via `PATCH …/config`.
 ///
 /// The check is CREATE TIME only. Nothing re-validates the stored path at
 /// spawn, so anything that can write inside the company root can later swap a
@@ -1440,7 +1444,7 @@ fn honored_company_dir(
         .filter(|d| !d.is_empty() && std::path::Path::new(d).is_absolute())?;
     let root = std::fs::canonicalize(root_dir).ok()?;
     let p = std::fs::canonicalize(client_dir).ok()?;
-    (p.starts_with(&root) && p.is_dir()).then_some(p)
+    (p != root && p.starts_with(&root) && p.is_dir()).then_some(p)
 }
 
 pub async fn create(state: &AppState, input: CreateInput) -> Result<SessionView, AppError> {
@@ -1562,11 +1566,11 @@ pub async fn create(state: &AppState, input: CreateInput) -> Result<SessionView,
 
     // Company sessions live under their company's root. The server owns the
     // namespace: an EXPLICIT client-supplied `input.dir` is honored ONLY when
-    // it canonicalizes inside `root_dir` (see below); anything else, including
+    // it canonicalizes strictly below `root_dir` (see below); anything else, including
     // a create that sends no dir at all, is FORCED to `<root_dir>/<name>/`, so
     // a company bot can never land outside its company root. Main bots
     // (`company_id` NULL) keep the free-form default-to-$HOME dir, bound in the
-    // `else` arm below and byte-identical to upstream.
+    // `else` arm below and byte-identical to before.
     let dir = if let Some(cid) = input.company_id {
         let company = db::companies::get(&state.pool, cid)
             .await?
@@ -1575,7 +1579,7 @@ pub async fn create(state: &AppState, input: CreateInput) -> Result<SessionView,
             return Err(AppError::BadRequest("company is archived".into()));
         }
         // The company root OWNS the namespace, but an EXPLICIT client dir that
-        // canonicalizes to a path INSIDE the root is honored: a client may
+        // canonicalizes to a dir strictly BELOW the root is honored: a client may
         // start a session in a repo that already lives in the company tree,
         // and forcing `<root_dir>/<name>/` there would strand that boot in an
         // empty per-session dir. Only
@@ -3555,13 +3559,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// §4.1: the root ITSELF is honored. It is inside the jail, and a bot that
-    /// works at the company root is a legitimate ask.
+    /// §4.1: the root ITSELF is not honored, spelled plainly or with a trailing
+    /// `.`: a bot whose cwd is the company root would drag the whole company
+    /// tree along on a later `move_company`.
     #[test]
-    fn honored_company_dir_honors_the_root_itself() {
+    fn honored_company_dir_refuses_the_root_itself() {
         let (root, base) = helper_root("self");
-        let want = std::fs::canonicalize(&root).unwrap();
-        assert_eq!(honored_company_dir(Some(root.to_str().unwrap()), &root), Some(want));
+        assert_eq!(honored_company_dir(Some(root.to_str().unwrap()), &root), None);
+        let dotted = root.join(".").display().to_string();
+        assert_eq!(honored_company_dir(Some(&dotted), &root), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3825,6 +3831,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(&root);
     }
+
     /// §4.1 — `duplicate()` bypasses `create()`'s dir-forcing; a duplicated
     /// COMPANY session gets its own re-derived `<root_dir>/<new>/` (never the
     /// source's folder), while a main-bot duplicate copies `dir` verbatim.
