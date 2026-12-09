@@ -141,14 +141,18 @@ printf 'source_dir=%s\nsha=%s\nnonce=%s\n' "$ROOT" "$GIT_SHA" "$NONCE" \
 # lives in the persistent data dir, so the final result is still readable after.
 LOG="$REQ_DIR/log"
 STATUS="$REQ_DIR/status"
-DEADLINE=$(( $(date +%s) + 180 ))
+# The runner builds first: a release build after a frontend change can take
+# about 4 min, so a 180 s wait gave up while the deploy was still running.
+WAIT_SECS="${SUPERMUX_DEPLOY_WAIT_SECS:-900}"
+case "$WAIT_SECS" in ''|*[!0-9]*) WAIT_SECS=900 ;; esac
+DEADLINE=$(( $(date +%s) + WAIT_SECS ))
 
-log "waiting for the root runner (streaming $LOG; up to 180s) …"
+log "waiting for the root runner (streaming $LOG; up to ${WAIT_SECS}s) …"
 
 # Wait for the runner to (re)create the log after it starts.
 while [ ! -s "$LOG" ]; do
   if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-    die "timed out waiting for the deploy runner to start (no $LOG after 180s).
+    die "timed out waiting for the deploy runner to start (no $LOG after ${WAIT_SECS}s).
   Is supermux-deploy.path enabled on this host? Check:
     journalctl -u supermux-deploy -n 50 --no-pager
     systemctl status supermux-deploy.path --no-pager"
@@ -190,7 +194,7 @@ case "$RESULT" in
     exit 1
     ;;
   *)
-    die "no result from the runner after 180s (last seen log: $LOG).
+    die "no result from the runner after ${WAIT_SECS}s (last seen log: $LOG).
   Inspect: journalctl -u supermux-deploy -n 50 --no-pager
            systemctl status supermux-deploy.service --no-pager"
     ;;
