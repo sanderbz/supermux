@@ -1471,7 +1471,12 @@ const BUDGET_ENTRY_JS = 166 * KB
 // were, instead of a walk through the Files tree and back via Home.
 //
 // Policy: 489.23 x 1.02 = 499.0 -> 499.
-const BUDGET_APP_JS = 499 * KB
+// RATCHETED 499 -> 500 after the 2026-12-09 PR wave (#307 #311 #312 #316 #332
+// #333 #334 #335 #206 and dependency bumps) landed together. Each passed this
+// gate alone; main measured 499.92 KB in CI on 43beba74 (entry 163.57 KB, under
+// its own gate). Same policy as the combined-wave entries above: ceil(measured)
+// with the measurement attached.
+const BUDGET_APP_JS = 500 * KB
 // RATCHETED 441 → 442 by "Keep me signed in" (the shared browser's per-tab// keep-alive). The branch parent measured 440.40 — 0.60 KB of headroom — and
 // this feature measures 441.41, so the +1.01 KB is attributed here rather than
 // guessed at. It lands in ONE lazy chunk and the hero path did not move:
