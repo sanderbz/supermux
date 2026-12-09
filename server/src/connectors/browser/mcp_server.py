@@ -23,6 +23,7 @@ server binary. The dashboard bearer token is NEVER handed to an agent.
 TOOLS
   browser_navigate(url)                    → go there, wait for load, report URL/title
   browser_click(selector | x,y)            → a real CDP mouse click
+  browser_type(text, selector?, clear?, key?) → fill a field (or pick a <select> option)
   browser_read(selector?, max_chars?)      → the page's (or an element's) text
   browser_screenshot()                     → a JPEG of the viewport, as an MCP image
   request_human_takeover(reason, …)        → hand the wheel to the human, and PARK
@@ -154,6 +155,36 @@ CLICK_TOOL = {
     },
 }
 
+TYPE_TOOL = {
+    "name": "browser_type",
+    "description": (
+        "Type into a field in the shared browser or a lent tab: an input, textarea, "
+        "contenteditable, or a <select> (the option whose value or label matches `text` is "
+        "chosen). Pass a CSS `selector` (or omit it to type into the focused field). By "
+        "default the field's current content is replaced; `clear: false` appends. `key` "
+        "(Enter, Tab, Escape, Backspace, ArrowUp/Down/Left/Right) is pressed afterwards. "
+        "Returns the field's resulting value. Refused while the human is driving, and on a "
+        "lent tab whose page is outside its allowed hosts."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "selector": {"type": "string", "description": "CSS selector of the field."},
+            "text": {"type": "string", "maxLength": 16384, "description": "Text to type (or the option to choose)."},
+            "clear": {"type": "boolean", "description": "Replace the current content (default true)."},
+            "key": {"type": "string", "description": "Optional key to press afterwards, e.g. Enter or Tab."},
+            "tab": {
+                "type": "string",
+                "description": (
+                    "Optional. A shared tab id from browser_list_tabs (tb_...). "
+                    "Omit to use your OWN throwaway browser."
+                ),
+            },
+        },
+        "required": ["text"],
+    },
+}
+
 READ_TOOL = {
     "name": "browser_read",
     "description": (
@@ -281,7 +312,7 @@ LIST_TABS_TOOL = {
 
 CONNECTED_TABS_TOOL = {
     "name": "browser_connected_tabs",
-    "description": "List this agent's human-enabled Chrome extension tabs. Use the returned target for browser_actions.",
+    "description": "List this agent's human-enabled Chrome extension tabs. Use the returned target for browser_actions. Once the owner connected Chrome, `tabs` also lists the owner's other open tabs: start control on one (or open a new tab) with browser_tab. A popup or new tab opened by a controlled tab (e.g. a login window) is listed as its own target with `opener` set to the opening tab's target; a tab whose connection dropped reconnects under the same target.",
     "inputSchema": {"type": "object", "properties": {}},
 }
 ACTIONS_TOOL = {
@@ -306,12 +337,64 @@ ACTIONS_TOOL = {
     },
 }
 
+TAB_TOOL = {
+    "name": "browser_tab",
+    "description": (
+        "Start browser control on a tab of the owner's Chrome (once the owner connected it "
+        "with the address and code Supermux shows): pick up an open tab by `tab_id` (from "
+        "browser_connected_tabs) or by `match` (a host such as business.facebook.com, or part "
+        "of a URL), or open a new tab with `url` (in the background unless `active`). With "
+        "`match` and `url`, the URL opens only when no tab matches. `active: true` also brings "
+        "a picked-up tab to the front (some menus only open in the front tab). `close: true` "
+        "with `tab_id` closes that tab. Returns the `target` for browser_actions. A tab's "
+        "target stays valid: if control drops, the next browser_actions picks the tab up again."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "tab_id": {"type": "integer", "description": "A tab id from browser_connected_tabs `tabs`."},
+            "match": {"type": "string", "description": "Host or part of a URL of an open tab."},
+            "url": {"type": "string", "description": "http(s) URL to open in a new tab."},
+            "active": {"type": "boolean", "description": "Bring the tab to the front (default false)."},
+            "close": {"type": "boolean", "description": "With tab_id: close that tab."},
+            "browser": {"type": "string", "description": "Optional: which Chrome, when several are connected."},
+        },
+    },
+}
+
+FIELD_TO_FILE_TOOL = {
+    "name": "browser_field_to_file",
+    "description": (
+        "Save the value of ONE element of a controlled tab (a client secret, an API key shown "
+        "once) straight to a file on the Supermux machine, without the value entering your "
+        "context. Answers with the length and a 4-character fingerprint only. The file is "
+        "0600 (new folders 0700), inside the home folder, never in .maxmax or .supermux; an "
+        "existing file is refused unless `overwrite`. Afterwards the element is left out of "
+        "snapshots and blurred on screen. Password fields are refused. To use the file on "
+        "another machine, copy it (scp) instead of reading it."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "Target from browser_tab or browser_connected_tabs."},
+            "selector": {"type": "string", "description": "CSS selector that matches exactly one element."},
+            "to": {"type": "string", "description": "File path, absolute or ~/…, e.g. ~/secrets/google-oauth.txt"},
+            "overwrite": {"type": "boolean", "description": "Replace an existing file (default false)."},
+            "frame": {"type": "string", "description": "Optional frame id from a snapshot."},
+        },
+        "required": ["target", "selector", "to"],
+    },
+}
+
 TOOLS = [
     CONNECTED_TABS_TOOL,
+    TAB_TOOL,
+    FIELD_TO_FILE_TOOL,
     ACTIONS_TOOL,
     LIST_TABS_TOOL,
     NAVIGATE_TOOL,
     CLICK_TOOL,
+    TYPE_TOOL,
     READ_TOOL,
     SCREENSHOT_TOOL,
     TAKEOVER_TOOL,
@@ -411,8 +494,8 @@ def _tab_arg(args):
     return {"tab": tab} if tab else {}
 
 
-def _control_call(tool, args):
-    payload, status = _post_tool(tool, args, 35)
+def _control_call(tool, args, timeout=35):
+    payload, status = _post_tool(tool, args, timeout)
     if status != 200 or payload.get("ok") is False:
         return _error_result({"error":payload.get("error") or f"browser control failed ({status})", "tool":tool})
     return payload
@@ -436,6 +519,18 @@ def tool_actions(args):
     if result.get("ok") is False:
         answer["isError"] = True
     return answer
+
+
+def tool_tab(args):
+    payload = {k: args[k] for k in ("tab_id", "match", "url", "active", "close", "browser") if k in args}
+    out = _control_call("tab", payload, 50)
+    return out if "content" in out else _text_result(out.get("result", out))
+
+
+def tool_field_to_file(args):
+    payload = {k: args[k] for k in ("target", "selector", "to", "overwrite", "frame") if k in args}
+    out = _control_call("field_to_file", payload, 40)
+    return out if "content" in out else _text_result(out.get("result", out))
 
 
 def tool_list_tabs(_args):
@@ -463,6 +558,24 @@ def tool_click(args):
         return _error_result({"error": "browser_click needs a `selector` or `x`+`y`"})
     payload.update(_tab_arg(args))
     out = _call("click", payload)
+    return out if "content" in out else _text_result(out.get("result", out))
+
+
+def tool_type(args):
+    text = args.get("text")
+    if not isinstance(text, str):
+        return _error_result({"error": "browser_type needs a `text`"})
+    payload = {"text": text}
+    selector = (args.get("selector") or "").strip()
+    if selector:
+        payload["selector"] = selector
+    if isinstance(args.get("clear"), bool):
+        payload["clear"] = args["clear"]
+    key = (args.get("key") or "").strip()
+    if key:
+        payload["key"] = key
+    payload.update(_tab_arg(args))
+    out = _call("type", payload)
     return out if "content" in out else _text_result(out.get("result", out))
 
 
@@ -524,9 +637,12 @@ def tool_takeover(args):
 HANDLERS = {
     "browser_list_tabs": tool_list_tabs,
     "browser_connected_tabs": tool_connected_tabs,
+    "browser_tab": tool_tab,
+    "browser_field_to_file": tool_field_to_file,
     "browser_actions": tool_actions,
     "browser_navigate": tool_navigate,
     "browser_click": tool_click,
+    "browser_type": tool_type,
     "browser_read": tool_read,
     "browser_screenshot": tool_screenshot,
     "request_human_takeover": tool_takeover,
@@ -668,5 +784,5 @@ def main():
 
 if __name__ == "__main__":
     if "--control-only" in sys.argv[1:]:
-        TOOLS = [tool for tool in TOOLS if tool["name"] in ("browser_connected_tabs", "browser_actions")]
+        TOOLS = [tool for tool in TOOLS if tool["name"] in ("browser_connected_tabs", "browser_tab", "browser_field_to_file", "browser_actions")]
     main()

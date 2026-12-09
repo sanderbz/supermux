@@ -22,6 +22,8 @@ test('overlay picks safe DOM context, edits, draws, captures visible content wit
  body.dispatchEvent(new w.MouseEvent('pointerup',{clientX:100,clientY:80,bubbles:true,cancelable:true}));
  assert.equal(shadow.querySelectorAll('.pin').length,2);assert.ok(shadow.querySelector('.stroke'));
  w.document.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));w.document.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));assert.equal(shadow.querySelector('.ui').hidden,true);
+ // Closed: nothing stays marked on the page (the SVG layer has no .hidden property; it needs the attribute).
+ assert.ok(shadow.querySelector('.scene').hasAttribute('hidden'));assert.equal(shadow.querySelector('.scene').childElementCount,0);
  w.eval(await readFile(new URL('../dist/content.js',import.meta.url),'utf8'));assert.equal(w.document.querySelectorAll('[data-supermux-overlay]').length,1);assert.equal(shadow.querySelector('.ui').hidden,false);
  await new Promise(r=>setTimeout(r,600));const draft=messages.filter(m=>m.type==='draft.save').at(-1).draft;assert.equal(draft.notes.length,2);assert.equal(JSON.stringify(draft.notes).includes('Hidden account'),false);
  assert.equal(JSON.stringify(draft.notes).includes('old default'),false);assert.equal(JSON.stringify(draft.notes).includes('hidden option'),false);assert.equal(JSON.stringify(draft.notes).includes('secret'),false);
@@ -32,11 +34,14 @@ test('review has one connection control, plain copy, and allows visible editable
   const dom=new JSDOM('<main><input id="field" type="password" value="never-extract-this"><p data-private>Visible private-labelled text</p></main>',{url:'https://demo.example',runScripts:'outside-only',pretendToBeVisual:true});
   const w=dom.window;w.CSS={escape:s=>s};Object.defineProperty(w,'crypto',{value:webcrypto});
   const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aV1sAAAAASUVORK5CYII=';
-  w.chrome={runtime:{id:'test',sendMessage:async()=>({ok:true,data:{connection:{paired,session:'agent',session_label:'Agent',company_label:'Company'},draft:{notes:[{id:'one',kind:'region',text:'Adjust this',rect:{x:20,y:20,width:30,height:40}}],message:'',snapshot:{viewport:{width:640,height:480},annotations:[],crops:[],preview:'data:image/png;base64,'+png,screenshot:{data_base64:png}}}}}),onMessage:{addListener(){}}}};
+  w.chrome={runtime:{id:'test',sendMessage:async()=>({ok:true,data:{connection:{paired,control_enabled:true,session:'agent',session_label:'Agent',company_label:'Company'},draft:{notes:[{id:'one',kind:'region',text:'Adjust this',rect:{x:20,y:20,width:30,height:40}}],message:'',snapshot:{viewport:{width:640,height:480},annotations:[],crops:[],preview:'data:image/png;base64,'+png,screenshot:{data_base64:png}}}}}),onMessage:{addListener(){}}}};
   const attach=w.Element.prototype.attachShadow;w.Element.prototype.attachShadow=function(options){return attach.call(this,{...options,mode:'open'});};
   w.Element.prototype.getBoundingClientRect=()=>({x:100,y:120,left:100,top:120,right:300,bottom:200,width:200,height:80});
   w.eval(await readFile(new URL('../dist/content.js',import.meta.url),'utf8'));await new Promise(r=>setTimeout(r,20));
   const root=w.document.querySelector('[data-supermux-overlay]').shadowRoot;
+  // No page pill covers it any more, so the toolbar always shows its connection chip.
+  const chip=root.querySelector('.bar .connection-control');assert.ok(chip);assert.equal(chip.classList.contains('control-external'),false);
+  assert.equal(root.querySelector('style').textContent.includes('control-external'),false);
   root.querySelector('[data-action="review"]').click();
   assert.equal(root.querySelectorAll('[data-action="settings"]').length,1);
   assert.equal(root.querySelector('.panel h2').textContent,'Screenshot and notes');

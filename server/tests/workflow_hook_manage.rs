@@ -24,6 +24,7 @@ const CREATE: &str = "/api/hook/workflow/create";
 const LIST: &str = "/api/hook/workflow/list";
 const DISABLE: &str = "/api/hook/workflow/disable";
 const DELETE: &str = "/api/hook/workflow/delete";
+const UPDATE: &str = "/api/hook/workflow/update";
 
 struct Harness {
     app: axum::Router,
@@ -179,15 +180,18 @@ async fn another_sessions_workflow_can_be_neither_listed_nor_paused_nor_deleted(
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"], json!([]), "A must not see B's workflow");
 
-    for uri in [DISABLE, DELETE] {
-        let (status, body) = hook(&h, uri, &a, json!({ "session": "m-a", "id": theirs })).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+    for uri in [DISABLE, DELETE, UPDATE] {
+        // B's id with A's own session is a 404, exactly like an unknown id.
+        let (status, body) =
+            hook(&h, uri, &a, json!({ "session": "m-a", "id": theirs, "title": "mine now" })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
         // Naming B in the payload with A's token is the same 401 as on create.
         let (status, _) = hook(&h, uri, &a, json!({ "session": "m-b", "id": theirs })).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
     }
     let still = row(&h, &theirs).await.expect("B's workflow survives");
     assert_eq!(still.enabled, 1, "and is still enabled");
+    assert_eq!(still.title, "B's check", "and keeps its title");
     h.cleanup();
 }
 
@@ -197,8 +201,8 @@ async fn no_token_or_the_dashboard_bearer_buys_nothing() {
     let a = make_session(&h, "m-a").await;
     let id = agent_created(&h, "m-a", &a, "mine").await;
 
-    for uri in [LIST, DISABLE, DELETE] {
-        let body = json!({ "session": "m-a", "id": id });
+    for uri in [LIST, DISABLE, DELETE, UPDATE] {
+        let body = json!({ "session": "m-a", "id": id, "enabled": false });
         let (status, _) = send(&h, Method::POST, uri, &[], body.clone()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} without a token");
         let (status, _) =
@@ -234,7 +238,7 @@ async fn the_owners_workflow_may_be_paused_but_not_deleted() {
 async fn a_missing_id_is_a_400_and_an_unknown_one_a_404() {
     let h = spawn_harness().await;
     let a = make_session(&h, "m-a").await;
-    for uri in [DISABLE, DELETE] {
+    for uri in [DISABLE, DELETE, UPDATE] {
         let (status, body) = hook(&h, uri, &a, json!({ "session": "m-a" })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
         let (status, body) = hook(&h, uri, &a, json!({ "session": "m-a", "id": "WF-nope" })).await;
@@ -303,6 +307,95 @@ async fn delete_removes_a_workflow_the_session_created_itself() {
     // A second delete is a 404, not a second ledger row.
     let (status, _) = hook(&h, DELETE, &a, json!({ "session": "m-a", "id": id })).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    h.cleanup();
+}
+
+// ── update ───────────────────────────────────────────────────────────────────
+
+async fn prompt_of(h: &Harness, id: &str) -> String {
+    db::workflows::steps_for(&h.state.pool, id).await.unwrap()[0].prompt.clone()
+}
+
+#[tokio::test]
+async fn update_changes_title_expression_and_prompt_of_its_own_workflow() {
+    let h = spawn_harness().await;
+    let a = make_session(&h, "m-a").await;
+    let id = agent_created(&h, "m-a", &a, "mine").await;
+    let before = row(&h, &id).await.unwrap().next_run;
+
+    let (status, body) = hook(
+        &h,
+        UPDATE,
+        &a,
+        json!({ "session": "m-a", "id": id, "title": "Nightly watch", "schedule_expr": "daily at 21:00", "prompt": "check the release job" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["changed"], json!(["title", "schedule_expr", "prompt"]));
+    let wf = row(&h, &id).await.unwrap();
+    assert_eq!(wf.title, "Nightly watch");
+    assert_eq!(wf.schedule_expr.as_deref(), Some("daily at 21:00"));
+    assert_ne!(wf.next_run, before, "a new expression gets a new next_run");
+    assert_eq!(prompt_of(&h, &id).await, "check the release job");
+    assert!(db::audit::has_action(&h.state.pool, "workflow.update").await.unwrap());
+
+    // A bad expression changes nothing.
+    let (status, body) =
+        hook(&h, UPDATE, &a, json!({ "session": "m-a", "id": id, "schedule_expr": "whenever" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(row(&h, &id).await.unwrap().schedule_expr.as_deref(), Some("daily at 21:00"));
+
+    // Nothing to change is a 400.
+    let (status, _) = hook(&h, UPDATE, &a, json!({ "session": "m-a", "id": id })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn update_switches_its_own_workflow_off_and_back_on() {
+    let h = spawn_harness().await;
+    let a = make_session(&h, "m-a").await;
+    let id = agent_created(&h, "m-a", &a, "mine").await;
+
+    let (status, body) = hook(&h, UPDATE, &a, json!({ "session": "m-a", "id": id, "enabled": false })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(row(&h, &id).await.unwrap().enabled, 0);
+
+    let (status, body) = hook(&h, UPDATE, &a, json!({ "session": "m-a", "id": id, "enabled": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let wf = row(&h, &id).await.unwrap();
+    assert_eq!(wf.enabled, 1);
+    assert!(wf.next_run.is_some(), "switched back on with a fresh next_run");
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn the_owners_workflow_may_be_switched_off_but_not_edited_or_switched_on() {
+    let h = spawn_harness().await;
+    let a = make_session(&h, "m-a").await;
+    let owners = owner_created(&h, "m-a", "Owner's daily check").await;
+
+    for change in [
+        json!({ "title": "renamed" }),
+        json!({ "schedule_expr": "every 1h" }),
+        json!({ "prompt": "do something else" }),
+    ] {
+        let mut req = json!({ "session": "m-a", "id": owners });
+        for (k, v) in change.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let (status, body) = hook(&h, UPDATE, &a, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{change}: {body}");
+    }
+    let wf = row(&h, &owners).await.unwrap();
+    assert_eq!(wf.title, "Owner's daily check");
+    assert_eq!(prompt_of(&h, &owners).await, "the owner's daily check");
+
+    let (status, body) = hook(&h, UPDATE, &a, json!({ "session": "m-a", "id": owners, "enabled": false })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = hook(&h, UPDATE, &a, json!({ "session": "m-a", "id": owners, "enabled": true })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(row(&h, &owners).await.unwrap().enabled, 0, "the owner switches it back on");
     h.cleanup();
 }
 

@@ -89,7 +89,84 @@ fn plan_browser(argv: &[String], session: &str) -> Result<Call> {
             body: json!({"session":session,"tool":"extension_list","args":{}}),
         });
     }
-    let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
+    // Lent tabs of the shared browser (no MCP reconnect needed after an upgrade).
+    match argv.first().map(String::as_str) {
+        Some("tabs") if argv.len() == 1 => {
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"list_tabs","args":{}}),
+            });
+        }
+        Some("type") if argv.len() == 4 => {
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"type",
+                    "args":{"tab":argv[1],"selector":argv[2],"text":argv[3]}}),
+            });
+        }
+        Some("type") if argv.len() == 3 && argv[1] == "--json" => {
+            let mut args: Value = serde_json::from_str(&argv[2])
+                .map_err(|e| anyhow!("--json is not valid JSON: {e}"))?;
+            let obj = args.as_object_mut().ok_or_else(|| anyhow!("--json must be an object"))?;
+            obj.remove("session");
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"type","args":args}),
+            });
+        }
+        Some("type") => return Err(anyhow!("usage: supermux-browser type <tab> <selector> <text> | type --json '{{\"tab\":\"tb_…\",\"selector\":\"…\",\"text\":\"…\",\"key\":\"Enter\"}}'")),
+        _ => {}
+    }
+    // "All my agents": pick up a tab of the owner's Chrome, or open one.
+    let tab_call = |args: Value| Call {
+        path: "/api/hook/browser/tool",
+        body: json!({"session":session,"tool":"tab","args":args}),
+    };
+    let pick = |what: &str| match what.parse::<i64>() {
+        Ok(id) => json!({"tab_id":id}),
+        Err(_) => json!({"match":what}),
+    };
+    match (argv.first().map(String::as_str), argv.len()) {
+        (Some("open"), 2) => return Ok(tab_call(json!({"url":argv[1]}))),
+        (Some("open"), 3) if argv[1] == "--front" => {
+            return Ok(tab_call(json!({"url":argv[2],"active":true})));
+        }
+        (Some("use"), 2) => return Ok(tab_call(pick(&argv[1]))),
+        (Some("front"), 2) => {
+            let mut args = pick(&argv[1]);
+            args["active"] = json!(true);
+            return Ok(tab_call(args));
+        }
+        (Some("close"), 2) => {
+            let id = argv[1].parse::<i64>().map_err(|_| anyhow!("usage: supermux-browser close <tab_id>"))?;
+            return Ok(tab_call(json!({"tab_id":id,"close":true})));
+        }
+        (Some("secret"), _) => {
+            // supermux-browser secret <target> --selector <css> --to <path> [--overwrite]
+            let usage = || anyhow!("usage: supermux-browser secret <target> --selector <css> --to <path> [--overwrite]");
+            let target = argv.get(1).filter(|t| !t.starts_with("--")).ok_or_else(usage)?;
+            let (mut selector, mut to, mut overwrite) = (None, None, false);
+            let mut i = 2;
+            while i < argv.len() {
+                match argv[i].as_str() {
+                    "--selector" => { selector = argv.get(i + 1).cloned(); i += 2; }
+                    "--to" => { to = argv.get(i + 1).cloned(); i += 2; }
+                    "--overwrite" => { overwrite = true; i += 1; }
+                    _ => return Err(usage()),
+                }
+            }
+            let (Some(selector), Some(to)) = (selector, to) else { return Err(usage()) };
+            return Ok(Call {
+                path: "/api/hook/browser/tool",
+                body: json!({"session":session,"tool":"field_to_file","args":{"target":target,"selector":selector,"to":to,"overwrite":overwrite}}),
+            });
+        }
+        (Some("open" | "use" | "front" | "close"), _) => {
+            return Err(anyhow!("usage: supermux-browser use <tab_id|host|part of URL> | front <tab_id|host> | open [--front] <url> | close <tab_id>"));
+        }
+        _ => {}
+    }
+    let mut args = json_escape_hatch(argv, session)?.ok_or_else(|| anyhow!("{}", "usage: supermux-browser list | use <tab_id|host> | front <tab_id|host> | open [--front] <url> | close <tab_id> | secret <target> --selector <css> --to <path> | tabs | type <tab> <selector> <text> | --json '{\"target\":\"…\",\"steps\":[{\"action\":\"snapshot\"}]}'"))?;
     args.as_object_mut().unwrap().remove("session");
     Ok(Call {
         path: "/api/hook/browser/tool",
@@ -226,12 +303,14 @@ fn plan_task(argv: &[String], session: &str) -> Result<Call> {
 /// Those three are the whole of what the create handler requires; anything else
 /// it accepts (`done_action`, a step chain) goes through `--json`.
 ///
-/// `list`, `disable <id>` and `delete <id>` manage the session's own workflows.
-/// They match only at their exact arity, so a create whose title happens to be
-/// "list" (three or more arguments) stays a create.
+/// `list`, `disable <id>`, `enable <id>`, `delete <id>` and
+/// `edit <id> title|expr|prompt <value…>` manage the session's own workflows.
+/// The short ones match only at their exact arity, so a create whose title
+/// happens to be "list" (three or more arguments) stays a create; `edit` needs
+/// one of its three field names in the third place.
 fn plan_schedule(argv: &[String], session: &str) -> Result<Call> {
     const USAGE: &str =
-        "usage: supermux-schedule <title> <schedule_expr> <prompt…>   (e.g. supermux-schedule 'Deploy check' 'every weekday at 08:00' Check the 08:00 deploy)\n       supermux-schedule list | disable <id> | delete <id>";
+        "usage: supermux-schedule <title> <schedule_expr> <prompt…>   (e.g. supermux-schedule 'Deploy check' 'every weekday at 08:00' Check the 08:00 deploy)\n       supermux-schedule list | disable <id> | enable <id> | delete <id>\n       supermux-schedule edit <id> title|expr|prompt <new value…>";
     if let Some(body) = json_escape_hatch(argv, session)? {
         return Ok(Call { path: "/api/hook/schedule/create", body });
     }
@@ -246,6 +325,22 @@ fn plan_schedule(argv: &[String], session: &str) -> Result<Call> {
                 "/api/hook/workflow/delete"
             };
             return Ok(Call { path, body: json!({ "session": session, "id": argv[1] }) });
+        }
+        (Some("enable"), 2) => {
+            return Ok(Call {
+                path: "/api/hook/workflow/update",
+                body: json!({ "session": session, "id": argv[1], "enabled": true }),
+            });
+        }
+        (Some("edit"), n) if n >= 4 && matches!(argv[2].as_str(), "title" | "expr" | "prompt") => {
+            let field = match argv[2].as_str() {
+                "title" => "title",
+                "expr" => "schedule_expr",
+                _ => "prompt",
+            };
+            let mut body = json!({ "session": session, "id": argv[1] });
+            body[field] = json!(argv[3..].join(" "));
+            return Ok(Call { path: "/api/hook/workflow/update", body });
         }
         _ => {}
     }
@@ -589,6 +684,40 @@ mod tests {
     }
 
     #[test]
+    fn browser_cli_types_into_a_lent_tab() {
+        let tabs = plan("supermux-browser", &args(&["tabs"]), "alpha").unwrap();
+        assert_eq!(tabs.body["tool"], "list_tabs");
+        let typed = plan("supermux-browser", &args(&["type", "tb_1", "#a", "3253ND 66"]), "alpha").unwrap();
+        assert_eq!(typed.path, "/api/hook/browser/tool");
+        assert_eq!(typed.body, json!({"session":"alpha","tool":"type","args":{"tab":"tb_1","selector":"#a","text":"3253ND 66"}}));
+        let json = plan("supermux-browser", &args(&["type", "--json", r#"{"tab":"tb_1","text":"x","key":"Enter","session":"beta"}"#]), "alpha").unwrap();
+        assert_eq!(json.body["session"], "alpha");
+        assert_eq!(json.body["args"], json!({"tab":"tb_1","text":"x","key":"Enter"}));
+        assert!(plan("supermux-browser", &args(&["type", "tb_1"]), "alpha").is_err());
+    }
+
+    #[test]
+    fn browser_cli_picks_up_or_opens_a_tab_of_the_owners_chrome() {
+        let by_id = plan("supermux-browser", &args(&["use", "42"]), "alpha").unwrap();
+        assert_eq!(by_id.body, json!({"session":"alpha","tool":"tab","args":{"tab_id":42}}));
+        let by_host = plan("supermux-browser", &args(&["use", "business.facebook.com"]), "alpha").unwrap();
+        assert_eq!(by_host.body["args"], json!({"match":"business.facebook.com"}));
+        let open = plan("supermux-browser", &args(&["open", "https://ads.google.com/"]), "alpha").unwrap();
+        assert_eq!(open.body["args"], json!({"url":"https://ads.google.com/"}));
+        assert!(plan("supermux-browser", &args(&["use"]), "alpha").is_err());
+        let front = plan("supermux-browser", &args(&["front", "42"]), "alpha").unwrap();
+        assert_eq!(front.body["args"], json!({"tab_id":42,"active":true}));
+        let close = plan("supermux-browser", &args(&["close", "42"]), "alpha").unwrap();
+        assert_eq!(close.body["args"], json!({"tab_id":42,"close":true}));
+        let opened = plan("supermux-browser", &args(&["open", "--front", "https://ads.google.com/"]), "alpha").unwrap();
+        assert_eq!(opened.body["args"], json!({"url":"https://ads.google.com/","active":true}));
+        assert!(plan("supermux-browser", &args(&["close", "ads.google.com"]), "alpha").is_err());
+        let secret = plan("supermux-browser", &args(&["secret", "bct_1", "--selector", "#secret", "--to", "~/s/google.txt"]), "alpha").unwrap();
+        assert_eq!(secret.body, json!({"session":"alpha","tool":"field_to_file","args":{"target":"bct_1","selector":"#secret","to":"~/s/google.txt","overwrite":false}}));
+        assert!(plan("supermux-browser", &args(&["secret", "bct_1", "--to", "~/x"]), "alpha").is_err());
+    }
+
+    #[test]
     fn browser_cli_stamps_identity_and_writes_screenshots_as_private_files() {
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
@@ -759,6 +888,25 @@ mod tests {
             .unwrap();
         assert_eq!(call.path, "/api/hook/schedule/create");
         assert_eq!(call.body["title"], json!("list"));
+    }
+
+    #[test]
+    fn schedule_enable_and_edit_go_to_the_update_route() {
+        let call = plan("supermux-schedule", &args(&["enable", "WF-1"]), "acme-a").unwrap();
+        assert_eq!(call.path, "/api/hook/workflow/update");
+        assert_eq!(call.body, json!({ "session": "acme-a", "id": "WF-1", "enabled": true }));
+
+        for (field, key) in [("title", "title"), ("expr", "schedule_expr"), ("prompt", "prompt")] {
+            let call = plan("supermux-schedule", &args(&["edit", "WF-1", field, "daily", "at", "9am"]), "acme-a")
+                .unwrap();
+            assert_eq!(call.path, "/api/hook/workflow/update", "{field}");
+            assert_eq!(call.body, json!({ "session": "acme-a", "id": "WF-1", key: "daily at 9am" }), "{field}");
+        }
+
+        // Not one of the three fields: an ordinary create titled "edit".
+        let call = plan("supermux-schedule", &args(&["edit", "in 20m", "Check", "it"]), "acme-a").unwrap();
+        assert_eq!(call.path, "/api/hook/schedule/create");
+        assert_eq!(call.body["title"], json!("edit"));
     }
 
     #[test]

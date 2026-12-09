@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Supermux \u00b7 Point & tell",
-  "description": "Annotate a website or let its paired Supermux agent control this tab.",
-  "version": "0.4.0",
+  "description": "Let your Supermux agents use this Chrome, and send page feedback.",
+  "version": "0.8.1",
   "permissions": [
     "activeTab",
     "scripting",
     "storage",
     "unlimitedStorage",
-    "debugger"
+    "debugger",
+    "alarms"
   ],
   "optional_host_permissions": [
     "https://*/*",

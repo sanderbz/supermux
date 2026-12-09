@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 // ReactDOM/Radix before a DOM exists. Those packages cache that environment.
 // Run these real DOM interactions in a fresh process; do not mutate the shared
 // test runner's window, React module cache, or viewer store.
-test('agent feedback settings pair, revoke, and isolate identities in a browser DOM', () => {
+test('the Chrome card shows address + code, lists the connected Chrome and disconnects it', () => {
   const result = Bun.spawnSync({
     cmd: [process.execPath, 'run', fileURLToPath(new URL('../fixtures/browser-feedback/browser-pairing.fixture.tsx', import.meta.url))],
     cwd: fileURLToPath(new URL('../../', import.meta.url)),
@@ -15,5 +15,5 @@ test('agent feedback settings pair, revoke, and isolate identities in a browser 
   const output = new TextDecoder().decode(result.stdout) + new TextDecoder().decode(result.stderr)
   if (result.exitCode !== 0) throw new Error(`Browser feedback DOM fixture failed:\n${output}`)
   expect(result.exitCode).toBe(0)
-  expect(output).toContain('Browser feedback DOM fixture passed (65 assertions).')
+  expect(output).toContain('Browser feedback DOM fixture passed (22 assertions).')
 }, 20_000)

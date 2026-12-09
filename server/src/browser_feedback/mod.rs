@@ -1,6 +1,8 @@
 //! Website-scoped browser-extension pairing and durable feedback outbox.
 pub mod control;
+pub mod hub;
 pub mod payload;
+pub mod secret;
 pub mod sites;
 
 use crate::{auth_human::AuthContext, db, error::AppError, state::AppState};
@@ -46,6 +48,10 @@ pub fn router_for(state: AppState) -> Router {
         .route("/api/sessions/{name}/browser-pairings", post(claim))
         .route("/api/sessions/{name}/browser-bindings", get(list))
         .route("/api/sessions/{name}/browser-bindings/{id}", delete(revoke))
+        // "URL + code": the owner's one place to connect Chrome for all agents.
+        .route("/api/browser/connect-code", post(connect_code))
+        .route("/api/browser/connections", get(connections))
+        .route("/api/browser/connections/{id}", delete(disconnect))
         .with_state(state)
 }
 pub(crate) fn extension_origin_allowed(origin: &HeaderValue) -> bool {
@@ -68,9 +74,13 @@ pub fn public_router_for(state: AppState) -> Router {
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
     Router::new()
+        .route("/api/browser/connect", post(connect))
         .route("/api/browser/pairings", post(create_pairing))
         .route("/api/browser/pairings/{id}", get(poll_pairing))
+        .route("/api/browser/bindings/{id}/all-sites", post(renew_all_sites))
+        .route("/api/browser/bindings/{id}/revoke", post(revoke_own))
         .route("/api/browser/feedback", post(accept_feedback))
+        .route("/api/browser/agents", get(agents))
         .route("/api/browser/feedback/{id}", get(feedback_status))
         .layer(DefaultBodyLimit::max(payload::MAX_BODY))
         .layer(cors)
@@ -84,6 +94,9 @@ struct PairBody {
     /// `origin` (default) or `all`. Old extensions never send it.
     #[serde(default)]
     scope: Option<String>,
+    /// `all`: "All my agents" (needs scope `all`). Old extensions never send it.
+    #[serde(default)]
+    agents: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +136,15 @@ async fn create_pairing(
 ) -> Result<Json<Value>, AppError> {
     let origin = payload::origin(&body.origin)?;
     let scope = parse_scope(body.scope.as_deref())?;
+    let agents = match body.agents.as_deref() {
+        None | Some("one") => "one",
+        Some("all") if scope == "all" => "all",
+        Some(_) => {
+            return Err(AppError::BadRequest(
+                "agents must be \"one\", or \"all\" with scope \"all\"".into(),
+            ))
+        }
+    };
     if body.origin.trim_end_matches('/') != origin {
         return Err(AppError::BadRequest(
             "pairing requires an exact website origin".into(),
@@ -162,11 +184,11 @@ async fn create_pairing(
     };
     let pairing_id = id("bp");
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-    sqlx::query("INSERT INTO browser_feedback_pairings(id,code_hash,token_hash,origin,created_at,expires_at,scope) VALUES(?,?,?,?,?,?,?)")
-        .bind(&pairing_id).bind(hash(&code)).bind(hash(&token)).bind(&origin).bind(at).bind(at+300).bind(scope).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO browser_feedback_pairings(id,code_hash,token_hash,origin,created_at,expires_at,scope,agents) VALUES(?,?,?,?,?,?,?,?)")
+        .bind(&pairing_id).bind(hash(&code)).bind(hash(&token)).bind(&origin).bind(at).bind(at+300).bind(scope).bind(agents).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(success(
-        json!({"id":pairing_id,"code":code,"poll_token":token,"expires_at":at+300,"scope":scope}),
+        json!({"id":pairing_id,"code":code,"poll_token":token,"expires_at":at+300,"scope":scope,"agents":agents}),
     ))
 }
 
@@ -188,7 +210,8 @@ async fn binding_summary(state: &AppState, b: &store::Binding) -> Result<Value, 
     Ok(
         json!({"id":b.id,"origin":b.origin,"session":b.session,"session_label":label,
         "company_id":b.company_id,"company_label":company_label,"control_connected":state.browser_control.connected(&b.id),
-        "scope":b.scope,"expires_at":b.expires_at}),
+        "scope":b.scope,"expires_at":b.expires_at,"agents":b.agents,
+        "owner_paired":owner_paired(state, b).await.unwrap_or(false)}),
     )
 }
 async fn poll_pairing(
@@ -230,6 +253,15 @@ pub(crate) async fn binding_is_current(
     state: &AppState,
     b: &store::Binding,
 ) -> Result<bool, AppError> {
+    binding_is_current_at(state, b, now()).await
+}
+/// [`binding_is_current`] with the All websites expiry checked against `at`
+/// (`i64::MIN` ignores it: everything else must still hold).
+async fn binding_is_current_at(
+    state: &AppState,
+    b: &store::Binding,
+    at: i64,
+) -> Result<bool, AppError> {
     if b.revoked_at.is_some() {
         return Ok(false);
     }
@@ -240,8 +272,12 @@ pub(crate) async fn binding_is_current(
         return Ok(false);
     }
     if b.all_sites() {
-        // Hard 24 h expiry, and only ever the owner's capability.
-        if b.expires_at.is_none_or(|at| at <= now()) {
+        // Hard 24 h expiry (not for "All my agents", which lasts until the
+        // owner turns it off), and only ever the owner's capability.
+        if !b.all_agents() && b.expires_at.is_none_or(|expiry| expiry <= at) {
+            return Ok(false);
+        }
+        if b.all_agents() && !owner_paired(state, b).await? {
             return Ok(false);
         }
         if let Some(user_id) = b.paired_by_user_id {
@@ -270,6 +306,351 @@ pub(crate) async fn binding_is_current(
     }
     Ok(true)
 }
+/// Was this binding paired by the Supermux owner: the owner token (no
+/// claiming user) or the company-unscoped human with role `owner`? Bindings
+/// from before claimant tracking (migration 45) also have no claiming user but
+/// may have been claimed by an admin, so those never count.
+pub(crate) async fn owner_paired(state: &AppState, b: &store::Binding) -> Result<bool, AppError> {
+    if b.paired_by_company_id.is_some() {
+        return Ok(false);
+    }
+    match b.paired_by_user_id {
+        Some(user_id) => Ok(db::human_users::get(&state.pool, user_id)
+            .await?
+            .is_some_and(|u| u.company_id.is_none() && u.role == "owner")),
+        None => {
+            let created: Option<i64> =
+                sqlx::query_scalar("SELECT created_at FROM browser_feedback_bindings WHERE id=?")
+                    .bind(&b.id)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            let tracked_since: Option<i64> = sqlx::query_scalar(
+                "SELECT CAST(strftime('%s', installed_on) AS INTEGER) FROM _sqlx_migrations WHERE version=45",
+            )
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten();
+            Ok(matches!((created, tracked_since), (Some(c), Some(t)) if c >= t))
+        }
+    }
+}
+
+/// `POST /api/browser/bindings/{id}/all-sites` (bearer: that binding's token).
+/// One click in the extension: a binding the owner paired (one website, or an
+/// active or expired All websites one) yields a new All websites binding for
+/// the same agent, expiring 24 h from now, without a new code. The previous
+/// binding is left as it is (an All websites one still ends at its own expiry).
+async fn renew_all_sites(
+    State(state): State<AppState>,
+    Path(binding_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let source = store::binding_for_token(&state.pool, &hash(bearer(&headers)?))
+        .await?
+        .filter(|b| b.id == binding_id)
+        .ok_or(AppError::Unauthorized)?;
+    // Everything but the 24 h expiry must still hold: not revoked, the agent
+    // unarchived and in the binding's company, the claimant unchanged.
+    if !binding_is_current_at(&state, &source, i64::MIN).await? {
+        return Err(AppError::Unauthorized);
+    }
+    if !owner_paired(&state, &source).await? {
+        return Err(AppError::Forbidden(
+            "only a pairing the Supermux owner made can switch to All websites; pair again with an All websites code".into(),
+        ));
+    }
+    let lock = state.lock_for(&source.session);
+    let _guard = lock.lock().await;
+    local_workspace(&state, &source.session).await?;
+    let at = now();
+    let mut tx = state.pool.begin().await?;
+    if !store::admit(&mut tx, "all-sites-renew", 20, at).await? {
+        tx.commit().await?;
+        return Err(AppError::TooManyRequests(
+            "too many All websites requests; retry in one minute".into(),
+        ));
+    }
+    // Re-read inside the write transaction: a revocation or claimant change
+    // after the checks above cannot slip past.
+    let still: Option<(Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT revoked_at,paired_by_user_id,paired_by_company_id FROM browser_feedback_bindings WHERE id=? AND token_hash=?",
+    )
+    .bind(&source.id)
+    .bind(&source.token_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if still != Some((None, source.paired_by_user_id, source.paired_by_company_id)) {
+        return Err(AppError::Unauthorized);
+    }
+    if let Some(user_id) = source.paired_by_user_id {
+        let current: Option<(Option<i64>, String)> =
+            sqlx::query_as("SELECT company_id,role FROM human_users WHERE id=?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if !matches!(current, Some((None, ref role)) if role == "owner") {
+            return Err(AppError::Forbidden(
+                "only a pairing the Supermux owner made can switch to All websites".into(),
+            ));
+        }
+    }
+    let new_id = id("bb");
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let expires_at = at + state.browser_control.all_sites_ttl_secs();
+    sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,company_id,paired_by_user_id,paired_by_company_id,scope,expires_at) VALUES(?,?,?,?,?,?,?,?,'all',?)")
+        .bind(&new_id).bind(&source.origin).bind(&source.session).bind(hash(&token)).bind(at)
+        .bind(source.company_id).bind(source.paired_by_user_id).bind(source.paired_by_company_id).bind(expires_at)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    let b = store::binding(&state.pool, &new_id).await?.unwrap();
+    db::audit::log(
+        &state.pool,
+        "browser_extension",
+        "browser_feedback.all_sites",
+        &b.session,
+        json!({"binding":new_id,"from":source.id,"origin":b.origin,"expires_at":expires_at}),
+    )
+    .await?;
+    let mut summary = binding_summary(&state, &b).await?;
+    summary["token"] = json!(token);
+    Ok(success(summary))
+}
+
+/// `POST /api/browser/bindings/{id}/revoke` (bearer: that binding's token).
+/// The extension turning a pairing off (e.g. the "All my agents" switch)
+/// revokes it here, so the token authorizes nothing afterwards.
+async fn revoke_own(
+    State(state): State<AppState>,
+    Path(binding_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let b = store::binding_for_token(&state.pool, &hash(bearer(&headers)?))
+        .await?
+        .filter(|b| b.id == binding_id)
+        .ok_or(AppError::Unauthorized)?;
+    sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=? WHERE id=? AND revoked_at IS NULL")
+        .bind(now())
+        .bind(&b.id)
+        .execute(&state.pool)
+        .await?;
+    state.browser_control.revoke(&b.id);
+    db::audit::log(
+        &state.pool,
+        "browser_extension",
+        "browser_feedback.revoke",
+        &b.session,
+        json!({"binding":b.id,"agents":b.agents}),
+    )
+    .await?;
+    Ok(success(json!({"revoked":true})))
+}
+
+// ── "URL + code" ─────────────────────────────────────────────────────────────
+//
+// The simple way to connect Chrome: the owner opens the Chrome card in any
+// chat, which shows this server's URL and a six-digit code; the extension asks
+// for exactly those two things. The result is an "All my agents" binding (every
+// agent on this server, every website except blocked ones, no expiry) whose
+// feedback goes to the chat that showed the code. Only the owner can make a
+// code; a code works once and for ten minutes.
+
+const CONNECT_CODE_TTL: i64 = 600;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectCodeBody {
+    session: String,
+}
+
+/// The origin the extension reaches this server at, from the request.
+fn request_origin(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .filter(|p| *p == "https" || *p == "http")
+        .unwrap_or(if host.ends_with(".ts.net") { "https" } else { "http" });
+    payload::origin(&format!("{proto}://{host}")).unwrap_or_else(|_| "http://127.0.0.1".into())
+}
+
+/// `POST /api/browser/connect-code` (owner): a fresh six-digit code.
+async fn connect_code(
+    State(state): State<AppState>,
+    axum::Extension(ctx): axum::Extension<AuthContext>,
+    headers: HeaderMap,
+    Json(body): Json<ConnectCodeBody>,
+) -> Result<Json<Value>, AppError> {
+    if !is_owner(&ctx) {
+        return Err(AppError::Forbidden(
+            "only the Supermux owner can connect Chrome for all agents".into(),
+        ));
+    }
+    crate::scope::authorize_session_for_human(&state, Some(&ctx), &body.session).await?;
+    local_workspace(&state, &body.session).await?;
+    let (user, company) = match &ctx {
+        AuthContext::Owner => (None, None),
+        AuthContext::Human { user_id, company_id, .. } => (Some(*user_id), *company_id),
+    };
+    let at = now();
+    let mut tx = state.pool.begin().await?;
+    if !store::admit(&mut tx, "connect-code", 20, at).await? {
+        tx.commit().await?;
+        return Err(AppError::TooManyRequests("too many codes; retry in one minute".into()));
+    }
+    sqlx::query("DELETE FROM browser_feedback_pairings WHERE expires_at<? AND binding_id IS NULL")
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+    let code = loop {
+        let code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000));
+        let taken: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM browser_feedback_pairings WHERE code_hash=?")
+                .bind(hash(&code))
+                .fetch_one(&mut *tx)
+                .await?;
+        if taken == 0 {
+            break code;
+        }
+    };
+    let unused = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    sqlx::query("INSERT INTO browser_feedback_pairings(id,code_hash,token_hash,origin,created_at,expires_at,scope,agents,session,paired_by_user_id,paired_by_company_id) VALUES(?,?,?,?,?,?,'all','all',?,?,?)")
+        .bind(id("bp")).bind(hash(&code)).bind(hash(&unused)).bind(request_origin(&headers)).bind(at)
+        .bind(at + CONNECT_CODE_TTL).bind(&body.session).bind(user).bind(company)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(success(json!({"code":code,"expires_at":at + CONNECT_CODE_TTL})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectBody {
+    code: String,
+}
+
+/// `POST /api/browser/connect` (the extension, no auth but the code): claim a
+/// code; answers the binding and its token once.
+async fn connect(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectBody>,
+) -> Result<Json<Value>, AppError> {
+    let code = body.code.trim();
+    if code.len() != 6 || !code.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(AppError::BadRequest("enter the six-digit code Supermux shows".into()));
+    }
+    let at = now();
+    let mut tx = state.pool.begin().await?;
+    if !store::admit(&mut tx, "connect-claim", 20, at).await? {
+        tx.commit().await?;
+        return Err(AppError::TooManyRequests("too many attempts; retry in one minute".into()));
+    }
+    let row: Option<(String, String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT id,origin,session,paired_by_user_id,paired_by_company_id FROM browser_feedback_pairings WHERE code_hash=? AND expires_at>? AND claimed_at IS NULL AND session IS NOT NULL AND agents='all'",
+    )
+    .bind(hash(code))
+    .bind(at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((pairing, origin, session, user, user_company)) = row else {
+        tx.commit().await?;
+        return Err(AppError::Conflict(
+            "this code is wrong, already used or expired; Supermux shows a new one".into(),
+        ));
+    };
+    let company: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT company_id FROM sessions WHERE name=?")
+            .bind(&session)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(company) = company else {
+        tx.commit().await?;
+        return Err(AppError::Conflict("the chat that showed this code is gone; show a new code".into()));
+    };
+    let binding_id = id("bb");
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,company_id,paired_by_user_id,paired_by_company_id,scope,expires_at,agents) VALUES(?,?,?,?,?,?,?,?,'all',NULL,'all')")
+        .bind(&binding_id).bind(&origin).bind(&session).bind(hash(&token)).bind(at)
+        .bind(company).bind(user).bind(user_company)
+        .execute(&mut *tx).await?;
+    sqlx::query("UPDATE browser_feedback_pairings SET binding_id=?,claimed_at=?,code_hash=NULL WHERE id=?")
+        .bind(&binding_id)
+        .bind(at)
+        .bind(&pairing)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let b = store::binding(&state.pool, &binding_id).await?.unwrap();
+    if !binding_is_current(&state, &b).await? {
+        sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=? WHERE id=?")
+            .bind(now())
+            .bind(&binding_id)
+            .execute(&state.pool)
+            .await?;
+        return Err(AppError::Forbidden("this code was not made by the Supermux owner".into()));
+    }
+    db::audit::log(
+        &state.pool,
+        "browser_extension",
+        "browser_feedback.connect",
+        &session,
+        json!({"binding":binding_id,"origin":origin,"agents":"all"}),
+    )
+    .await?;
+    let mut summary = binding_summary(&state, &b).await?;
+    summary["token"] = json!(token);
+    Ok(success(summary))
+}
+
+/// `GET /api/browser/connections` (owner): the Chromes connected for all agents.
+async fn connections(
+    State(state): State<AppState>,
+    axum::Extension(ctx): axum::Extension<AuthContext>,
+) -> Result<Json<Value>, AppError> {
+    if !is_owner(&ctx) {
+        return Err(AppError::Forbidden("only the Supermux owner manages Chrome connections".into()));
+    }
+    let mut out = Vec::new();
+    for b in store::all_agent_bindings(&state.pool).await? {
+        if !binding_is_current(&state, &b).await? {
+            continue;
+        }
+        let created: i64 = sqlx::query_scalar("SELECT created_at FROM browser_feedback_bindings WHERE id=?")
+            .bind(&b.id)
+            .fetch_one(&state.pool)
+            .await?;
+        let (connected, offline_since) = state.browser_control.hubs.live(&b.id);
+        out.push(json!({"id":b.id,"session":b.session,"created_at":created,
+            "connected":connected,"offline_since":offline_since}));
+    }
+    Ok(success(json!(out)))
+}
+
+/// `DELETE /api/browser/connections/{id}` (owner): disconnect that Chrome.
+async fn disconnect(
+    State(state): State<AppState>,
+    Path(binding_id): Path<String>,
+    axum::Extension(ctx): axum::Extension<AuthContext>,
+) -> Result<Json<Value>, AppError> {
+    if !is_owner(&ctx) {
+        return Err(AppError::Forbidden("only the Supermux owner manages Chrome connections".into()));
+    }
+    let changed = sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=? WHERE id=? AND agents='all' AND revoked_at IS NULL")
+        .bind(now())
+        .bind(&binding_id)
+        .execute(&state.pool)
+        .await?
+        .rows_affected();
+    if changed == 0 {
+        return Err(AppError::NotFound("connection".into()));
+    }
+    state.browser_control.revoke(&binding_id);
+    db::audit::log(&state.pool, "user", "browser_feedback.disconnect", &binding_id, json!({}))
+        .await?;
+    Ok(success(json!({"disconnected":true})))
+}
+
 struct LocalWorkspace {
     workspace: PathBuf,
     // Company evidence belongs to the company, even when an authorized agent
@@ -448,7 +829,7 @@ async fn claim(
             return Err(AppError::NotFound(format!("session '{name}'")));
         }
     }
-    let p:Option<store::Pairing> = sqlx::query_as("SELECT id,token_hash,origin,expires_at,binding_id,scope FROM browser_feedback_pairings WHERE code_hash=? AND expires_at>? AND claimed_at IS NULL")
+    let p:Option<store::Pairing> = sqlx::query_as("SELECT id,token_hash,origin,expires_at,binding_id,scope,agents FROM browser_feedback_pairings WHERE code_hash=? AND expires_at>? AND claimed_at IS NULL")
         .bind(hash(&body.code)).bind(at).fetch_optional(&mut *tx).await?;
     let Some(p) = p else {
         tx.commit().await?;
@@ -469,9 +850,10 @@ async fn claim(
             // wider scope, then claim again with scope "all".
             tx.commit().await?;
             return Ok(success(json!({"approval_required":"all","origin":p.origin,
-                "ttl_secs":sites::ALL_SITES_TTL_SECS})));
+                "ttl_secs":sites::ALL_SITES_TTL_SECS,"agents":p.agents})));
         }
-        Some(at + state.browser_control.all_sites_ttl_secs())
+        // "All my agents" has no expiry: it lasts until the owner turns it off.
+        (p.agents != "all").then(|| at + state.browser_control.all_sites_ttl_secs())
     } else {
         if approved != "origin" {
             tx.commit().await?;
@@ -482,7 +864,7 @@ async fn claim(
         None
     };
     let binding_id = id("bb");
-    sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,company_id,paired_by_user_id,paired_by_company_id,scope,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)").bind(&binding_id).bind(&p.origin).bind(&name).bind(&p.token_hash).bind(at).bind(company_id).bind(paired_by_user_id).bind(paired_by_company_id).bind(&p.scope).bind(expires_at).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at,company_id,paired_by_user_id,paired_by_company_id,scope,expires_at,agents) VALUES(?,?,?,?,?,?,?,?,?,?,?)").bind(&binding_id).bind(&p.origin).bind(&name).bind(&p.token_hash).bind(at).bind(company_id).bind(paired_by_user_id).bind(paired_by_company_id).bind(&p.scope).bind(expires_at).bind(&p.agents).execute(&mut *tx).await?;
     sqlx::query(
         "UPDATE browser_feedback_pairings SET binding_id=?,claimed_at=?,code_hash=NULL WHERE id=?",
     )
@@ -498,7 +880,7 @@ async fn claim(
         "user",
         "browser_feedback.pair",
         &name,
-        json!({"binding":binding_id,"origin":b.origin,"scope":b.scope,"expires_at":b.expires_at}),
+        json!({"binding":binding_id,"origin":b.origin,"scope":b.scope,"expires_at":b.expires_at,"agents":b.agents}),
     )
     .await?;
     Ok(success(binding_summary(&state, &b).await?))
@@ -562,18 +944,25 @@ async fn accept_feedback(
     Json(mut body): Json<Payload>,
 ) -> Result<Json<Value>, AppError> {
     let binding = authenticated_binding(&state, &headers).await?;
-    let validated = body.validate(&binding.origin)?;
+    // "All my agents": feedback may come from any website the owner is on.
+    let bound = if binding.all_agents() {
+        payload::origin(&body.url)?
+    } else {
+        binding.origin.clone()
+    };
+    let validated = body.validate(&bound)?;
     for (index, annotation) in body.annotations.iter_mut().enumerate() {
         annotation.number = Some(index as u32 + 1);
     }
+    let recipient = recipient(&state, &binding, body.session.as_deref()).await?;
+    let target = recipient.as_deref().unwrap_or(&binding.session).to_string();
     // Serialize accepts against revoke and session sends, without waking it.
-    let lock = state.lock_for(&binding.session);
+    let lock = state.lock_for(&target);
     let _guard = lock.lock().await;
     let binding = authenticated_binding(&state, &headers).await?;
     if let Some(f) = store::by_client(&state.pool, &binding.id, &body.client_id).await? {
-        return Ok(success(
-            json!({"id":f.id,"status":f.status,"session":binding.session}),
-        ));
+        let session = f.session.unwrap_or(binding.session);
+        return Ok(success(json!({"id":f.id,"status":f.status,"session":session})));
     }
     let pending:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM browser_feedback WHERE binding_id=? AND status IN ('queued','sending')").bind(&binding.id).fetch_one(&state.pool).await?;
     if pending >= 30 {
@@ -589,7 +978,7 @@ async fn accept_feedback(
     if total.saturating_add(bytes_total as i64) > 1024 * 1024 * 1024 {
         return Err(AppError::TooManyRequests("stored browser feedback reached its 1 GiB limit; completed feedback expires after 30 days".into()));
     }
-    let workspace = local_workspace(&state, &binding.session).await?;
+    let workspace = local_workspace(&state, &target).await?;
     let feedback_id = id("bf");
     let dir = artifact_directory(&workspace.artifact_root, &feedback_id).await?;
     let result:Result<String,AppError> = async {
@@ -621,29 +1010,84 @@ async fn accept_feedback(
         }
     };
     let at = now();
-    if let Err(e) = sqlx::query("INSERT INTO browser_feedback(id,binding_id,client_id,status,artifact_dir,prompt,bytes_total,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?,?,?)")
-        .bind(&feedback_id).bind(&binding.id).bind(&body.client_id).bind(dir.to_string_lossy().as_ref()).bind(&prompt).bind(bytes_total as i64).bind(at).bind(at).execute(&state.pool).await {
+    if let Err(e) = sqlx::query("INSERT INTO browser_feedback(id,binding_id,client_id,status,session,artifact_dir,prompt,bytes_total,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?,?,?,?)")
+        .bind(&feedback_id).bind(&binding.id).bind(&body.client_id).bind(&recipient).bind(dir.to_string_lossy().as_ref()).bind(&prompt).bind(bytes_total as i64).bind(at).bind(at).execute(&state.pool).await {
         let _=tokio::fs::remove_dir_all(&dir).await;return Err(e.into());
     }
     db::audit::log(
         &state.pool,
         "browser-extension",
         "browser_feedback.queue",
-        &binding.session,
+        &target,
         json!({"feedback":feedback_id,"binding":binding.id,"annotations":body.annotations.len()}),
     )
     .await?;
-    let company_id = db::sessions::get(&state.pool, &binding.session)
+    let company_id = db::sessions::get(&state.pool, &target)
         .await?
         .and_then(|s| s.company_id);
     let _ = state.sse_tx.send(crate::state::SseEvent {
         event: "browser-feedback".into(),
         company_id,
-        payload: json!({"id":feedback_id,"session":binding.session,"status":"queued"}),
+        payload: json!({"id":feedback_id,"session":target,"status":"queued"}),
     });
     Ok(success(
-        json!({"id":feedback_id,"status":"queued","session":binding.session}),
+        json!({"id":feedback_id,"status":"queued","session":target}),
     ))
+}
+/// The chat a feedback goes to when the extension picked one: only an "All my
+/// agents" connection (made by the owner) may choose, and only a live chat.
+/// `None`: the connection's own chat.
+async fn recipient(
+    state: &AppState,
+    binding: &store::Binding,
+    wanted: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let Some(wanted) = wanted.filter(|w| *w != binding.session) else {
+        return Ok(None);
+    };
+    if !binding.all_agents() {
+        return Err(AppError::BadRequest(
+            "this connection sends to its own chat only".into(),
+        ));
+    }
+    match db::sessions::get(&state.pool, wanted).await? {
+        Some(s) if s.archived == 0 && s.host_id.is_none() && matches!(s.provider.as_str(), "claude" | "codex") => Ok(Some(s.name)),
+        _ => Err(AppError::BadRequest(
+            "that chat no longer exists; pick another one".into(),
+        )),
+    }
+}
+/// The chats an "All my agents" connection can send feedback to, for the
+/// extension's picker: the owner's live chats, most recently used first.
+async fn agents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let binding = authenticated_binding(&state, &headers).await?;
+    if !binding.all_agents() {
+        return Err(AppError::Forbidden(
+            "only an All my agents connection can list chats".into(),
+        ));
+    }
+    let companies: std::collections::HashMap<i64, String> = db::companies::list(&state.pool, true)
+        .await?
+        .into_iter()
+        .map(|c| (c.id, c.display_name))
+        .collect();
+    let mut list = db::sessions::list(&state.pool).await?;
+    list.sort_by(|a, b| b.last_send.cmp(&a.last_send).then_with(|| a.name.cmp(&b.name)));
+    // Only chats that can receive feedback: local Claude or Codex.
+    let chats: Vec<Value> = list
+        .into_iter()
+        .filter(|s| s.host_id.is_none() && matches!(s.provider.as_str(), "claude" | "codex"))
+        .take(300)
+        .map(|s| {
+            let label = if s.display_name.trim().is_empty() { s.name.clone() } else { s.display_name.clone() };
+            let company = s.company_id.and_then(|id| companies.get(&id).cloned());
+            json!({"session":s.name,"label":label,"company":company,"last_send":s.last_send})
+        })
+        .collect();
+    Ok(success(json!({"default":binding.session,"chats":chats})))
 }
 async fn feedback_status(
     State(state): State<AppState>,
@@ -830,14 +1274,15 @@ pub async fn tick(state: &AppState) -> Result<(), AppError> {
             .await?;
             continue;
         }
-        if let Err(e) = validate_delivery_workspace(state, &binding.session, &f).await {
+        let target = f.session.clone().unwrap_or_else(|| binding.session.clone());
+        if let Err(e) = validate_delivery_workspace(state, &target, &f).await {
             store::transition(&state.pool, &f.id, "queued", "failed", Some(&e.to_string())).await?;
             continue;
         }
         if !store::transition(&state.pool, &f.id, "queued", "sending", None).await? {
             continue;
         }
-        match send_feedback_text(state, &binding.session, &f.prompt, &f.id).await {
+        match send_feedback_text(state, &target, &f.prompt, &f.id).await {
             Ok(()) => {
                 store::transition(&state.pool, &f.id, "sending", "sent", None).await?;
             }
@@ -1117,6 +1562,83 @@ mod tests {
     async fn cleanup(state: AppState, dir: PathBuf) {
         state.pool.close().await;
         let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn url_and_code_connect_all_agents_and_feedback_comes_from_any_site() {
+        let (state, app, dir) = setup().await;
+        // Only the owner can show a code.
+        let (status, _) = request(&app, Method::POST, "/api/browser/connect-code", None,
+            Some(json!({"session":"agent"}))).await;
+        assert_ne!(status, StatusCode::OK);
+        let (status, c) = request(&app, Method::POST, "/api/browser/connect-code", Some(TOKEN),
+            Some(json!({"session":"agent"}))).await;
+        assert_eq!(status, StatusCode::OK, "{c}");
+        let code = c["data"]["code"].as_str().unwrap().to_owned();
+        assert_eq!(code.len(), 6);
+        // A wrong code is refused; the right one connects, once.
+        let (status, _) = request(&app, Method::POST, "/api/browser/connect", None,
+            Some(json!({"code":"000000"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, b) = request(&app, Method::POST, "/api/browser/connect", None,
+            Some(json!({"code":code}))).await;
+        assert_eq!(status, StatusCode::OK, "{b}");
+        assert_eq!(b["data"]["agents"], "all");
+        assert_eq!(b["data"]["scope"], "all");
+        assert_eq!(b["data"]["expires_at"], Value::Null, "no 24 h limit");
+        let token = b["data"]["token"].as_str().unwrap().to_owned();
+        let (status, _) = request(&app, Method::POST, "/api/browser/connect", None,
+            Some(json!({"code":code}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a code works once");
+        let binding = store::binding_for_token(&state.pool, &hash(&token)).await.unwrap().unwrap();
+        assert!(binding.all_agents());
+        assert!(binding_is_current(&state, &binding).await.unwrap());
+        // Every agent has it.
+        assert!(super::hub::enabled(&state).await);
+        // Feedback from any website goes to the chat that showed the code.
+        let (status, f) = request(&app, Method::POST, "/api/browser/feedback", Some(&token),
+            Some(feedback("simple-1", "https://anything.example/page"))).await;
+        assert_eq!(status, StatusCode::OK, "{f}");
+        assert_eq!(f["data"]["session"], "agent");
+        // The owner can pick another chat in the extension: it lists the live
+        // chats, and feedback goes to the picked one (its own workspace, its
+        // own delivery), never to an archived or unknown chat.
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        db::sessions::insert_minimal(&state.pool, "other", dir.join("other").to_str().unwrap(), "claude").await.unwrap();
+        db::sessions::insert_minimal(&state.pool, "plain-shell", dir.join("other").to_str().unwrap(), "shell").await.unwrap();
+        let (status, chats) = request(&app, Method::GET, "/api/browser/agents", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{chats}");
+        assert_eq!(chats["data"]["default"], "agent");
+        let names: Vec<&str> = chats["data"]["chats"].as_array().unwrap().iter().map(|c| c["session"].as_str().unwrap()).collect();
+        assert!(names.contains(&"agent") && names.contains(&"other"), "{names:?}");
+        assert!(!names.contains(&"plain-shell"), "a shell cannot receive feedback: {names:?}");
+        let mut picked = feedback("simple-3", "https://anything.example/page");
+        picked["session"] = json!("other");
+        let (status, f) = request(&app, Method::POST, "/api/browser/feedback", Some(&token), Some(picked.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{f}");
+        assert_eq!(f["data"]["session"], "other");
+        let row = store::get(&state.pool, f["data"]["id"].as_str().unwrap()).await.unwrap().unwrap();
+        assert_eq!(row.session.as_deref(), Some("other"));
+        assert!(row.artifact_dir.contains("/other/.supermux/"), "{}", row.artifact_dir);
+        let (status, again) = request(&app, Method::POST, "/api/browser/feedback", Some(&token), Some(picked)).await;
+        assert_eq!((status, &again["data"]["session"]), (StatusCode::OK, &json!("other")), "a retry keeps its chat");
+        let mut gone = feedback("simple-4", "https://anything.example/page");
+        gone["session"] = json!("nobody");
+        let (status, _) = request(&app, Method::POST, "/api/browser/feedback", Some(&token), Some(gone)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The owner sees the Chrome and can disconnect it.
+        let (status, list) = request(&app, Method::GET, "/api/browser/connections", Some(TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["data"].as_array().unwrap().len(), 1);
+        assert_eq!(list["data"][0]["connected"], false);
+        let id = list["data"][0]["id"].as_str().unwrap().to_owned();
+        let (status, _) = request(&app, Method::DELETE, &format!("/api/browser/connections/{id}"), Some(TOKEN), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!super::hub::enabled(&state).await);
+        let (status, _) = request(&app, Method::POST, "/api/browser/feedback", Some(&token),
+            Some(feedback("simple-2", "https://anything.example/page"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a disconnected Chrome sends nothing");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2761,6 +3283,92 @@ mod tests {
         let b = store::binding(&state.pool, &id).await.unwrap().unwrap();
         assert!(b.revoked_at.is_some());
         assert!(!binding_is_current(&state, &b).await.unwrap());
+        cleanup(state, dir).await;
+    }
+
+    /// Pairs `origin` with scope `scope` as `ctx` (None = owner token); returns
+    /// (binding id, extension token = the poll token).
+    async fn paired_as(state: &AppState, app: &Router, ctx: Option<&AuthContext>, scope: &str) -> (String, String) {
+        let body = if scope == "all" { json!({"origin":"https://example.test","scope":"all"}) } else { json!({"origin":"https://example.test"}) };
+        let p = start_pairing(app, body).await;
+        let claim = if scope == "all" { json!({"code":p["code"],"scope":"all"}) } else { json!({"code":p["code"]}) };
+        let (status, b) = match ctx {
+            None => request(app, Method::POST, "/api/sessions/agent/browser-pairings", Some(TOKEN), Some(claim)).await,
+            Some(ctx) => scoped_request(state, ctx, Method::POST, "/api/sessions/agent/browser-pairings", Some(claim)).await,
+        };
+        assert_eq!(status, StatusCode::OK, "{b}");
+        (b["data"]["id"].as_str().unwrap().into(), p["poll_token"].as_str().unwrap().into())
+    }
+    async fn renew(app: &Router, id: &str, token: &str) -> (StatusCode, Value) {
+        request(app, Method::POST, &format!("/api/browser/bindings/{id}/all-sites"), Some(token), None).await
+    }
+
+    #[tokio::test]
+    async fn an_owner_pairing_switches_to_all_websites_without_a_code() {
+        let (state, app, dir) = setup().await;
+        // One website, paired with the owner token.
+        let (id, token) = paired_as(&state, &app, None, "origin").await;
+        let (status, body) = renew(&app, &id, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let b = &body["data"];
+        assert_eq!(b["scope"], "all");
+        assert_eq!(b["origin"], "https://example.test");
+        assert_eq!(b["session"], "agent");
+        assert_eq!(b["owner_paired"], true);
+        assert_ne!(b["id"], id.as_str());
+        let new_token = b["token"].as_str().unwrap().to_owned();
+        assert!(new_token.len() >= 32 && new_token != token);
+        let expires = b["expires_at"].as_i64().unwrap();
+        assert!((expires - now() - sites::ALL_SITES_TTL_SECS).abs() <= 5, "{expires}");
+        let all = store::binding_for_token(&state.pool, &hash(&new_token)).await.unwrap().unwrap();
+        assert!(all.all_sites() && binding_is_current(&state, &all).await.unwrap());
+        // The single-website binding is left as it was.
+        let old = store::binding(&state.pool, &id).await.unwrap().unwrap();
+        assert!(old.revoked_at.is_none() && !old.all_sites());
+        // An expired All websites binding renews too, for 24 h from now.
+        sqlx::query("UPDATE browser_feedback_bindings SET expires_at=? WHERE id=?")
+            .bind(now() - 10).bind(&all.id).execute(&state.pool).await.unwrap();
+        let (status, body) = renew(&app, &all.id, &new_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["data"]["expires_at"].as_i64().unwrap() > now() + 3600);
+        // Token and id must belong together; a revoked binding renews nothing.
+        assert_eq!(renew(&app, &id, &new_token).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(renew(&app, &id, "x".repeat(40).as_str()).await.0, StatusCode::UNAUTHORIZED);
+        sqlx::query("UPDATE browser_feedback_bindings SET revoked_at=1 WHERE id=?").bind(&id).execute(&state.pool).await.unwrap();
+        assert_eq!(renew(&app, &id, &token).await.0, StatusCode::UNAUTHORIZED);
+        // An archived agent renews nothing either.
+        let (id2, token2) = paired_as(&state, &app, None, "origin").await;
+        sqlx::query("UPDATE sessions SET archived=1 WHERE name='agent'").execute(&state.pool).await.unwrap();
+        assert_eq!(renew(&app, &id2, &token2).await.0, StatusCode::UNAUTHORIZED);
+        cleanup(state, dir).await;
+    }
+
+    #[tokio::test]
+    async fn only_owner_pairings_switch_to_all_websites() {
+        let (state, app, dir) = setup().await;
+        // The company-unscoped human owner may.
+        let owner = unscoped_human(&state, "owner2@example.test", "owner").await;
+        let (id, token) = paired_as(&state, &app, Some(&owner), "origin").await;
+        let (status, body) = renew(&app, &id, &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let renewed = store::binding(&state.pool, body["data"]["id"].as_str().unwrap()).await.unwrap().unwrap();
+        let AuthContext::Human { user_id, .. } = owner else { unreachable!() };
+        assert_eq!(renewed.paired_by_user_id, Some(user_id));
+        // An unscoped admin may not.
+        let admin = unscoped_human(&state, "admin2@example.test", "admin").await;
+        let (id, token) = paired_as(&state, &app, Some(&admin), "origin").await;
+        let (status, body) = renew(&app, &id, &token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        // A binding from before claimant tracking (no claiming user, older
+        // than migration 45) may have been an admin's: it may not either.
+        sqlx::query("INSERT INTO browser_feedback_bindings(id,origin,session,token_hash,created_at) VALUES('bb_legacy','https://example.test','agent',?,1)")
+            .bind(hash(&"l".repeat(43))).execute(&state.pool).await.unwrap();
+        assert_eq!(renew(&app, "bb_legacy", &"l".repeat(43)).await.0, StatusCode::FORBIDDEN);
+        // A company member may not.
+        let (member, _, _) = company_member(&state, &dir).await;
+        let (token, id) = pair_as_member(&state, &app, &member).await;
+        let (status, body) = renew(&app, &id, &token).await;
+        assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED), "{status} {body}");
         cleanup(state, dir).await;
     }
 

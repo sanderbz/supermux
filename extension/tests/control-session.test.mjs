@@ -8,25 +8,29 @@ const until=async check=>{for(let i=0;i<200;i++){if(check())return;await new Pro
 function fixture(options={}) {
   const site='https://example.test',tab={id:7,url:site+'/page',title:'Fixture'};
   let config={origin:'https://server.test',epoch:'one',bindings:{[site]:{id:'binding-a',token:'private-a',session:'agent-a',company_label:'Company A'}}};
-  const records=[],sockets=[],commands=[],detaches=[],saved={},messages=[];
+  const records=[],sockets=[],commands=[],detaches=[],attaches=[],saved={},messages=[],icon=new Map(),injected=[],others=new Map(),targets=[];
+  const setIcon=key=>async value=>{icon.set(value.tabId,{...icon.get(value.tabId),[key]:value[key]});};
   let command=async method=>method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:tab.url,loaderId:'doc1'}}}:method==='Runtime.evaluate'?{result:{value:'fixture result'}}:{};
   class Socket {
     readyState=0;
-    constructor(url){this.url=url;sockets.push(this);queueMicrotask(()=>{this.readyState=1;this.onopen?.();});}
-    send(payload){const frame=JSON.parse(payload);records.push(frame);if(frame.type==='auth')queueMicrotask(()=>this.receive(options.ready?.(frame)??{type:'ready',lease_id:frame.lease_id,connection_id:'connection-'+sockets.length}));}
+    constructor(url){this.url=url;sockets.push(this);const n=sockets.length;queueMicrotask(()=>{if(options.unreachable?.(n)){this.readyState=3;this.onerror?.();this.onclose?.();return;}this.readyState=1;this.onopen?.();});}
+    send(payload){const frame=JSON.parse(payload);records.push(frame);if(frame.type==='auth')queueMicrotask(()=>{const answer=options.ready?.(frame,sockets.length)??{type:'ready',lease_id:frame.lease_id,connection_id:'connection-'+sockets.length};if(answer==='close')this.drop();else this.receive(answer);});}
     receive(frame){this.onmessage?.({data:JSON.stringify(frame)});}
     close(){this.readyState=3;queueMicrotask(()=>this.onclose?.());}
+    // The connection drops (network, server restart) without a stop frame.
+    drop(){this.readyState=3;this.onclose?.();}
   }
   const chrome={
     storage:{session:{async get(key){return {[key]:saved[key]};},async set(value){Object.assign(saved,value);}}},
     permissions:{async contains(){return true;},onRemoved:event()},
-    tabs:{async get(){return {...tab};},async sendMessage(_id,message){messages.push(message);return message.type==='control.prepare'?{ok:true}:undefined;},onRemoved:event(),onUpdated:event()},
-    scripting:{async executeScript(){}},
-    debugger:{onEvent:event(),onDetach:event(),async attach(){},async detach(target){detaches.push(target);},async sendCommand(target,method,params){commands.push({target,method,params});return command(method,params);}},
+    tabs:{async get(id=7){const found=id===7?tab:others.get(id);if(!found)throw new Error('No tab with id: '+id);return {...found};},async sendMessage(_id,message){messages.push(message);return message.type==='control.prepare'?{ok:true}:undefined;},onRemoved:event(),onUpdated:event(),onCreated:event(),onReplaced:event()},
+    scripting:{async executeScript(value){injected.push(value);}},
+    action:{setPopup:setIcon('popup'),setBadgeText:setIcon('text'),setBadgeBackgroundColor:setIcon('color'),setBadgeTextColor:async()=>{},setTitle:setIcon('title')},
+    debugger:{onEvent:event(),onDetach:event(),async attach(target){attaches.push(target);},async detach(target){detaches.push(target);},async sendCommand(target,method,params){commands.push({target,method,params});return command(method,params,target);},async getTargets(){return targets.map(t=>({...t}));}},
   };
   const service=createControlService({chrome,getConfig:async()=>config,WebSocketClass:Socket,...options});
   const sender={frameId:0,url:tab.url};
-  return {service,chrome,tab,records,sockets,commands,detaches,saved,messages,
+  return {service,chrome,tab,records,sockets,commands,detaches,attaches,saved,messages,icon,injected,others,targets,
     setConfig(value){config=value;},getConfig(){return config;},setCommand(fn){command=fn;},
     start:()=>service.handle('control.start',{...tab},sender),stop:()=>service.handle('control.stop',{...tab},sender),
     async batch(steps,id='request',timeout_ms=1000){sockets.at(-1).receive({type:'command',id,steps,timeout_ms});await until(()=>records.some(r=>r.type==='result'&&r.id===id));return records.find(r=>r.type==='result'&&r.id===id);},
@@ -79,19 +83,25 @@ test('cross-origin or unavailable tab URL fails closed before input dispatch',as
   }
 });
 
-test('a batch stuck past its timeout grace detaches, and a fresh activation is usable after old CDP completion',async()=>{
+test('a batch stuck past its timeout grace re-attaches and control stays on the same tab',async()=>{
   const f=fixture({runGraceMs:30}),held=deferred(),entered=deferred();try{
-    await f.start();f.setCommand(async method=>{if(method==='Runtime.evaluate'){entered.resolve();await held.promise;return {result:{value:'late'}};}return {};});
-    f.sockets[0].receive({type:'command',id:'timeout',steps:[{action:'evaluate',expression:'1'}],timeout_ms:15});await entered.promise;await until(()=>f.detaches.length===1);
-    held.resolve();f.setCommand(async method=>method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:f.tab.url}}}:method==='Runtime.evaluate'?{result:{value:'fresh'}}:{});
-    await f.start();const result=await f.batch([{action:'evaluate',expression:'2'}],'fresh');assert.equal(result.results[0],'fresh');assert.notEqual(f.records.filter(r=>r.type==='auth')[0].lease_id,f.records.filter(r=>r.type==='auth')[1].lease_id);
+    await f.start();f.setCommand(async method=>{if(method==='Runtime.evaluate'){entered.resolve();await held.promise;return {result:{value:'late'}};}return method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:f.tab.url}}}:{};});
+    f.sockets[0].receive({type:'command',id:'timeout',steps:[{action:'evaluate',expression:'1'}],timeout_ms:15});await entered.promise;
+    await until(()=>f.detaches.length===1&&f.attaches.length===2);
+    assert.equal((await f.service.status(7)).state,'active','control stays on');
+    assert.equal(f.sockets.length,1,'same connection');assert.equal(f.sockets[0].readyState,1);
+    assert.equal(f.records.some(r=>r.type==='stop'),false,'no stop sent to Supermux');
+    f.setCommand(async method=>method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:f.tab.url}}}:method==='Runtime.evaluate'?{result:{value:'fresh'}}:{});
+    held.resolve();await new Promise(r=>setTimeout(r,10));
+    const result=await f.batch([{action:'evaluate',expression:'2'}],'fresh');assert.equal(result.ok,true);assert.equal(result.results[0],'fresh');
+    assert.equal(f.records.filter(r=>r.type==='result'&&r.id==='timeout'&&r.ok).length,0,'the stuck batch never reports success');
   }finally{held.resolve();await f.stop();}
 });
-
 test('worker restart detaches persisted grants without silently reconnecting',async()=>{
-  const detached=[];const chrome={storage:{session:{async get(){return {controlSessions:[{tabId:9}]};},async set(){} }},debugger:{async detach(target){detached.push(target);},onEvent:event(),onDetach:event()},tabs:{async get(){return {id:9,url:'https://example.test/'};},onRemoved:event(),onUpdated:event()},permissions:{onRemoved:event()}};
+  const detached=[],badges=[];const chrome={storage:{session:{async get(){return {controlSessions:[{tabId:9}]};},async set(){} }},debugger:{async detach(target){detached.push(target);},onEvent:event(),onDetach:event()},tabs:{async get(){return {id:9,url:'https://example.test/'};},onRemoved:event(),onUpdated:event()},permissions:{onRemoved:event()},action:{async setPopup(){},async setTitle(){},async setBadgeText(value){badges.push(value);}}};
   const service=createControlService({chrome,getConfig:async()=>null,WebSocketClass:class{constructor(){assert.fail('No automatic socket');}}});
   assert.equal((await service.status(9)).state,'idle');assert.deepEqual(detached,[{tabId:9}]);
+  await until(()=>badges.length>0);assert.deepEqual(badges,[{tabId:9,text:''}],'a stale ON badge from before the restart is cleared');
 });
 
 test('unknown frame selectors and oversized UTF-8 text are rejected without browser mutation',async()=>{
@@ -170,7 +180,7 @@ test('a cancelled batch ends only that batch and control stays connected',async(
   }finally{await f.stop();}
 });
 
-test('server lease expiry ends control and the pill shows why and until when',async()=>{
+test('server lease expiry ends control and the popup shows why and until when',async()=>{
   const f=fixture();try{
     const expires=Date.now()+3600000;await f.start();
     assert.equal((await f.service.status(7)).lease_expires_at,null);
@@ -236,7 +246,7 @@ test('All websites: leaving the paired origin keeps control and reports the new 
     const state=await f.start();assert.equal(state.state,'active');
     const status=await f.service.status(7);assert.equal(status.scope,'all');assert.ok(status.expires_at>Date.now());
     f.navigate('https://other.test/next');await new Promise(r=>setTimeout(r,10));
-    assert.deepEqual(f.records.filter(r=>r.type==='navigated'),[{type:'navigated',origin:'https://other.test'}]);
+    assert.deepEqual(f.records.filter(r=>r.type==='navigated'),[{type:'navigated',origin:'https://other.test',url:'https://other.test/next'}]);
     const result=await f.batch([{action:'evaluate',expression:'1'}]);assert.equal(result.ok,true);assert.equal(result.origin,'https://other.test');
     assert.equal((await f.service.status(7)).state,'active');
   }finally{await f.stop();}
@@ -269,14 +279,52 @@ test('All websites: navigate to a blocked domain or subdomain is refused before 
   }finally{await f.stop();}
 });
 
-test('All websites: the page pill lives in an isolated world and its Stop ends control',async()=>{
+test('All websites: nothing is drawn on any page; the toolbar badge is red and Chrome Cancel ends control',async()=>{
   const f=allSites();try{
-    await f.start();await until(()=>f.commands.some(c=>c.method==='Runtime.evaluate'&&String(c.params.expression).includes('All websites')));
-    const binding=f.commands.find(c=>c.method==='Runtime.addBinding');assert.equal(binding.params.executionContextName,'supermux-control');
-    assert.equal(f.commands.find(c=>c.method==='Page.addScriptToEvaluateOnNewDocument').params.worldName,'supermux-control');
-    f.chrome.debugger.onEvent.emit({tabId:7},'Runtime.bindingCalled',{name:binding.params.name,payload:'stop'});
-    await until(()=>f.detaches.length===1);await until(()=>f.saved.controlSessions.length===0);assert.equal((await f.service.status(7)).state,'idle');
+    await f.start();f.navigate('https://other.test/next');await new Promise(r=>setTimeout(r,10));
+    assert.deepEqual(f.injected,[],'no script injected into the page');
+    assert.equal(f.commands.some(c=>['Runtime.addBinding','Page.addScriptToEvaluateOnNewDocument','Page.createIsolatedWorld'].includes(c.method)),false,'no isolated-world page UI');
+    assert.equal(f.commands.some(c=>c.method==='Runtime.evaluate'),false,'no page script beyond agent actions');
+    await until(()=>f.icon.get(7)?.text==='ON');
+    assert.deepEqual({popup:f.icon.get(7).popup,color:f.icon.get(7).color},{popup:'control.html',color:'#c62828'});
+    assert.match(f.icon.get(7).title,/^Supermux: agent-a controls this tab \(All websites until /);
+    assert.equal((await f.service.status(7)).current_site,'https://other.test');
+    // Chrome's own "is being debugged" Cancel detaches the debugger.
+    f.chrome.debugger.onDetach.emit({tabId:7},'canceled_by_user');
+    await until(()=>f.saved.controlSessions.length===0);await until(()=>f.icon.get(7).text==='');
+    const state=await f.service.status(7);assert.equal(state.state,'idle');assert.match(state.error,/Stopped in Chrome/);
+    assert.equal(f.records.find(r=>r.type==='stop')?.reason,'Stopped in Chrome');
   }finally{await f.stop();}
+});
+
+test('All websites: a renderer navigation to a blocked site in the main frame ends control before it commits',async()=>{
+  const f=allSites();try{
+    await f.start();assert.ok(f.commands.some(c=>c.method==='Page.getFrameTree'),'main frame id is known from the start');
+    f.chrome.debugger.onEvent.emit({tabId:7},'Page.frameRequestedNavigation',{frameId:'child',url:'https://paypal.com/'});
+    await new Promise(r=>setTimeout(r,10));assert.equal(f.detaches.length,0,'a subframe navigation is not the tab leaving');
+    f.chrome.debugger.onEvent.emit({tabId:7},'Page.frameRequestedNavigation',{frameId:'main',url:'https://www.paypal.com/signin'});
+    await until(()=>f.detaches.length===1);assert.equal(f.records.find(r=>r.type==='stop')?.code,'blocked_site');
+  }finally{await f.stop();}
+});
+
+test('single website: the badge is dark green while on and cleared after Stop; no page UI',async()=>{
+  const f=fixture();try{
+    await f.start();
+    assert.deepEqual({...f.icon.get(7),title:undefined},{popup:'control.html',text:'ON',color:'#1f5f3a',title:undefined});
+    assert.match(f.icon.get(7).title,/controls this tab \(this website\)/);
+    await f.stop();assert.equal(f.icon.get(7).text,'');assert.equal(f.icon.get(7).popup,'control.html');
+    assert.deepEqual(f.injected,[]);
+    // A tab whose binding was removed loses the popup again.
+    f.setConfig({...f.getConfig(),bindings:{}});await f.service.connectionChanged();
+    assert.equal(f.icon.get(7).popup,'');assert.equal(f.icon.get(7).title,'Annotate this page with Supermux');
+  }finally{await f.stop();}
+});
+
+test('control starts on a page without an annotation overlay; a failed draft save still refuses',async()=>{
+  const f=fixture();f.chrome.tabs.sendMessage=async(_id,message)=>{if(message.type==='control.prepare')throw new Error('Could not establish connection. Receiving end does not exist.');};
+  try{assert.equal((await f.start()).state,'active');}finally{await f.stop();}
+  const g=fixture();let attached=false;g.chrome.debugger.attach=async()=>{attached=true;};g.chrome.tabs.sendMessage=async(_id,message)=>{if(message.type==='control.prepare')throw new Error('The message port closed before a response was received.');};
+  try{await assert.rejects(g.start(),e=>e.code==='draft_not_saved');assert.equal(attached,false);}finally{await g.stop();}
 });
 
 test('All websites: an expired binding or a server without scope support never controls',async()=>{
@@ -296,5 +344,168 @@ test('a single-website binding still ends control when the tab leaves its origin
     await f.start();f.tab.url='https://other.test/';f.chrome.debugger.onEvent.emit({tabId:7},'Page.frameNavigated',{frame:{id:'main',url:'https://other.test/',loaderId:'x'}});
     await until(()=>f.detaches.length===1);assert.equal(f.records.some(r=>r.type==='navigated'),false);
     const result=await f.service.status(7);assert.equal(result.scope,'origin');
+  }finally{await f.stop();}
+});
+
+// ── Robustness: Chrome detaches, dropped connections, popups ───────────────
+const untilLong=async check=>{for(let i=0;i<300;i++){if(await check())return;await new Promise(resolve=>setTimeout(resolve,10));}assert.fail('Expected control lifecycle event');};
+const tree=url=>({frameTree:{frame:{id:'main',url,loaderId:'doc-'+url}}});
+
+test('a debugger detach other than Cancel re-attaches; the batch in flight fails retryably and the next one works',async()=>{
+  const f=fixture(),held=deferred(),entered=deferred();try{
+    await f.start();assert.equal(f.attaches.length,1);
+    f.setCommand(async method=>{if(method==='Runtime.evaluate'){entered.resolve();await held.promise;return {result:{value:'late'}};}return method==='Page.getFrameTree'?tree(f.tab.url):{};});
+    f.sockets[0].receive({type:'command',id:'inflight',steps:[{action:'evaluate',expression:'1'},{action:'evaluate',expression:'2'}],timeout_ms:1000});
+    await entered.promise;
+    f.chrome.debugger.onDetach.emit({tabId:7},'target_closed');
+    await until(()=>f.attaches.length===2);held.resolve();
+    await until(()=>f.records.some(r=>r.type==='result'&&r.id==='inflight'));
+    const failed=f.records.find(r=>r.type==='result'&&r.id==='inflight');
+    assert.equal(failed.ok,false);assert.equal(failed.error.code,'debugger_detached');assert.equal(failed.outcome_unknown,true);assert.match(failed.error.message,/fresh snapshot/);
+    assert.equal(f.commands.filter(c=>c.method==='Runtime.evaluate').length,1,'the batch is neither continued nor replayed');
+    f.setCommand(slowEvaluate(0,'after'));
+    const next=await f.batch([{action:'evaluate',expression:'3'}],'after');assert.equal(next.ok,true);assert.equal(next.results[0],'after');
+    assert.equal((await f.service.status(7)).state,'active');assert.equal(f.sockets.length,1,'the WebSocket and its lease stay');assert.equal(f.detaches.length,0);
+    assert.equal(f.records.some(r=>r.type==='stop'),false);
+  }finally{held.resolve();await f.stop();}
+});
+
+test('Chrome detaching again and again ends control after three re-attaches a minute; a closed tab ends it',async()=>{
+  const f=fixture();try{
+    await f.start();
+    for(let i=1;i<=3;i++){f.chrome.debugger.onDetach.emit({tabId:7},'target_closed');await untilLong(()=>f.attaches.length===1+i);await new Promise(r=>setTimeout(r,5));}
+    assert.equal((await f.service.status(7)).state,'active');
+    f.chrome.debugger.onDetach.emit({tabId:7},'target_closed');
+    await untilLong(()=>f.detaches.length===1);
+    assert.match((await f.service.status(7)).error,/kept detaching/);assert.equal(f.attaches.length,4);
+  }finally{await f.stop();}
+  const g=fixture();try{
+    await g.start();const original=g.chrome.tabs.get;g.chrome.tabs.get=async()=>{throw new Error('No tab with id: 7');};
+    g.chrome.debugger.onDetach.emit({tabId:7},'target_closed');
+    await untilLong(()=>g.records.some(r=>r.type==='stop'));g.chrome.tabs.get=original;
+    assert.equal(g.records.find(r=>r.type==='stop').reason,'The tab closed');assert.equal(g.attaches.length,1);
+  }finally{await g.stop();}
+});
+
+test('a command that finds the debugger detached re-attaches instead of ending control',async()=>{
+  const f=fixture();try{
+    await f.start();let detached=true;
+    f.setCommand(async method=>{if(method==='Runtime.evaluate'&&detached){detached=false;throw new Error('Debugger is not attached to the tab with id: 7.');}return method==='Page.getFrameTree'?tree(f.tab.url):method==='Runtime.evaluate'?{result:{value:'ok'}}:{};});
+    const first=await f.batch([{action:'evaluate',expression:'1'}],'first');assert.equal(first.error.code,'debugger_detached');
+    await until(()=>f.attaches.length===2);
+    const second=await f.batch([{action:'evaluate',expression:'2'}],'second');assert.equal(second.ok,true,JSON.stringify(second.error));assert.equal(second.results[0],'ok');
+    assert.equal((await f.service.status(7)).state,'active');
+  }finally{await f.stop();}
+});
+
+test('a detach while the tab sits on a blocked site ends control instead of re-attaching',async()=>{
+  const f=allSites();try{
+    await f.start();f.tab.url='https://www.paypal.com/signin';
+    f.chrome.debugger.onDetach.emit({tabId:7},'target_closed');
+    await until(()=>f.detaches.length===1);assert.equal(f.attaches.length,1);
+    assert.equal(f.records.find(r=>r.type==='stop')?.code,'blocked_site');
+  }finally{await f.stop();}
+});
+
+test('a replaced tab moves control to the new tab id',async()=>{
+  const f=fixture();try{
+    await f.start();f.others.set(8,{...f.tab,id:8});
+    f.chrome.tabs.onReplaced.emit(8,7);f.chrome.debugger.onDetach.emit({tabId:7},'target_closed');
+    await until(()=>f.attaches.some(a=>a.tabId===8));
+    await untilLong(async()=>(await f.service.status(8)).state==='active');
+    const result=await f.batch([{action:'evaluate',expression:'1'}],'moved');assert.equal(result.ok,true,JSON.stringify(result.error));
+    assert.equal(f.commands.filter(c=>c.method==='Runtime.evaluate').at(-1).target.tabId,8);
+    assert.equal((await f.service.status(7)).state,'idle');assert.equal(f.sockets.length,1);
+  }finally{await f.service.handle('control.stop',{...f.tab,id:8},{frameId:0});await f.stop();}
+});
+
+test('a dropped WebSocket reconnects with the same lease and tab key; the batch in flight is not replayed',async()=>{
+  const f=fixture({reconnectDelaysMs:[5,5,5],ready:frame=>({type:'ready',lease_id:frame.lease_id,connection_id:'same-target',tab:frame.tab})}),held=deferred(),entered=deferred();try{
+    await f.start();
+    f.setCommand(async method=>{if(method==='Runtime.evaluate'){entered.resolve();await held.promise;return {result:{value:'late'}};}return {};});
+    f.sockets[0].receive({type:'command',id:'inflight',steps:[{action:'evaluate',expression:'1'},{action:'evaluate',expression:'2'}],timeout_ms:1000});
+    await entered.promise;f.sockets[0].drop();
+    assert.equal((await f.service.status(7)).state,'reconnecting');assert.equal(f.icon.get(7)?.text,'ON');
+    await untilLong(async()=>(await f.service.status(7)).state==='active');
+    const auths=f.records.filter(r=>r.type==='auth');assert.equal(auths.length,2);
+    assert.equal(auths[1].lease_id,auths[0].lease_id);assert.equal(auths[1].tab,auths[0].tab);assert.match(auths[0].tab,/^tab-[0-9a-f]{16}$/);
+    held.resolve();await new Promise(r=>setTimeout(r,20));
+    assert.equal(f.commands.filter(c=>c.method==='Runtime.evaluate').length,1,'never replayed');
+    assert.equal(f.records.some(r=>r.type==='result'&&r.id==='inflight'),false,'the server already answered the agent');
+    f.setCommand(slowEvaluate(0,'after'));const next=await f.batch([{action:'evaluate',expression:'3'}],'after');assert.equal(next.ok,true);
+    assert.equal(f.detaches.length,0);assert.equal(f.attaches.length,1,'the debugger stays attached');
+    // A server that lost our heartbeat says "disconnected": connect again.
+    f.sockets.at(-1).receive({type:'stop',reason:'disconnected'});
+    await untilLong(()=>f.records.filter(r=>r.type==='auth').length===3);
+    await untilLong(async()=>(await f.service.status(7)).state==='active');assert.equal(f.detaches.length,0);
+  }finally{held.resolve();await f.stop();}
+});
+
+test('a server that refuses the reconnection, or stays unreachable, ends control',async()=>{
+  const f=fixture({reconnectDelaysMs:[5,5],ready:(frame,n)=>n===1?{type:'ready',lease_id:frame.lease_id,connection_id:'c',tab:frame.tab}:'close'});
+  try{await f.start();f.sockets[0].drop();await untilLong(()=>f.detaches.length===1);assert.equal(f.sockets.length,2,'no retry after a refusal');assert.match((await f.service.status(7)).error,/closed the browser control connection/);}finally{await f.stop();}
+  const g=fixture({reconnectDelaysMs:[5,5,5],unreachable:n=>n>1});
+  try{await g.start();g.sockets[0].drop();await untilLong(()=>g.detaches.length===1);assert.equal(g.sockets.length,4);assert.match((await g.service.status(7)).error,/could not be reached/);}finally{await g.stop();}
+  const h=fixture({reconnectDelaysMs:[5,5],ready:(frame,n)=>n===1?{type:'ready',lease_id:frame.lease_id,connection_id:'c'}:{type:'stop',reason:'revoked'}});
+  try{await h.start();h.sockets[0].drop();await untilLong(()=>h.detaches.length===1);assert.match((await h.service.status(7)).error,/no longer has access/);}finally{await h.stop();}
+});
+
+function popups({all=true,echo=true}={}){
+  const ready=frame=>({type:'ready',lease_id:frame.lease_id,connection_id:'target-'+frame.tab,...(echo?{tab:frame.tab}:{}),...(all?{scope:'all',expires_at:Date.now()+3600000,blocked_sites:['paypal.com'],blocked_hosts:[]}:{})});
+  const f=all?allSites({ready,popupWaitMs:2000}):fixture({ready,popupWaitMs:2000});
+  const urls=new Map([[7,()=>f.tab.url]]);
+  f.setCommand(async(method,_params,target)=>method==='Page.getFrameTree'?tree(urls.get(target.tabId)?.()):method==='Runtime.evaluate'?{result:{value:'in tab '+target.tabId}}:{});
+  // Chrome shows the extension no URL for a tab it has no access to.
+  f.open=(id,url='about:blank')=>{f.others.set(id,{id});f.targets.push({tabId:id,type:'page',url});urls.set(id,()=>f.targets.find(t=>t.tabId===id).url);f.chrome.tabs.onCreated.emit({id,openerTabId:7});};
+  f.go=(id,url)=>{f.targets.find(t=>t.tabId===id).url=url;};
+  return f;
+}
+
+test('a popup opened by a controlled tab is controlled too, names its opener, and ends on its own',async()=>{
+  const f=popups();try{
+    await f.start();const main=f.records.find(r=>r.type==='auth');
+    f.open(9);await new Promise(r=>setTimeout(r,50));assert.equal(f.sockets.length,1,'nothing before the popup shows a website');
+    f.go(9,'https://login.other.test/oauth');
+    await untilLong(async()=>(await f.service.status(9)).state==='active');
+    const auth=f.records.filter(r=>r.type==='auth')[1];
+    assert.equal(auth.opener,'target-'+main.tab);assert.notEqual(auth.tab,main.tab);assert.equal(auth.binding_id,main.binding_id);assert.equal(auth.origin,main.origin);assert.equal(auth.url,'https://login.other.test/oauth');
+    assert.ok(f.attaches.some(a=>a.tabId===9));
+    f.sockets[1].receive({type:'command',id:'popup',steps:[{action:'evaluate',expression:'1'}],timeout_ms:1000});
+    await until(()=>f.records.some(r=>r.type==='result'&&r.id==='popup'));
+    const result=f.records.find(r=>r.type==='result'&&r.id==='popup');assert.equal(result.ok,true);assert.equal(result.results[0],'in tab 9');assert.equal(result.origin,'https://login.other.test');
+    assert.equal((await f.service.status(9)).popup,true);
+    // Closing the popup ends only its own control.
+    f.chrome.tabs.onRemoved.emit(9);await until(()=>f.detaches.some(d=>d.tabId===9));
+    assert.equal((await f.service.status(7)).state,'active');assert.equal(f.sockets[0].readyState,1);
+  }finally{await f.stop();}
+});
+
+test('a popup on a blocked site, a popup of a single-website pairing on another website, or an old server: no control',async()=>{
+  const blocked=popups();try{
+    await blocked.start();blocked.open(9,'https://www.paypal.com/checkout');await new Promise(r=>setTimeout(r,80));
+    assert.equal(blocked.sockets.length,1);assert.equal(blocked.attaches.some(a=>a.tabId===9),false,'never attached to the blocked site');
+  }finally{await blocked.stop();}
+  const single=popups({all:false});try{
+    await single.start();single.open(9,'https://other.test/');single.open(10,'https://example.test/same-site-popup');
+    await untilLong(async()=>(await single.service.status(10)).state==='active');
+    assert.equal(single.attaches.some(a=>a.tabId===9),false);assert.equal(single.sockets.length,2);
+  }finally{await single.service.handle('control.stop',{...single.tab,id:10},{frameId:0});await single.stop();}
+  const old=popups({echo:false});try{
+    await old.start();old.open(9,'https://other.test/');await new Promise(r=>setTimeout(r,80));
+    assert.equal(old.sockets.length,1,'a server without tab keys would replace the opener');
+  }finally{await old.stop();}
+});
+
+test('a popup that redirects to a blocked site ends its own control; Stop on the opener ends its popups',async()=>{
+  const f=popups();try{
+    await f.start();f.open(9,'https://login.other.test/');
+    await untilLong(async()=>(await f.service.status(9)).state==='active');
+    f.go(9,'https://www.paypal.com/');f.chrome.debugger.onEvent.emit({tabId:9},'Page.frameNavigated',{frame:{id:'main',url:'https://www.paypal.com/',loaderId:'pp'}});
+    await until(()=>f.detaches.some(d=>d.tabId===9));
+    assert.equal(f.records.filter(r=>r.type==='stop').at(-1).code,'blocked_site');
+    assert.equal((await f.service.status(7)).state,'active');
+    f.open(11,'https://other.test/second');await untilLong(async()=>(await f.service.status(11)).state==='active');
+    await f.stop();
+    await until(()=>f.detaches.some(d=>d.tabId===11));assert.equal((await f.service.status(11)).state,'idle');
   }finally{await f.stop();}
 });

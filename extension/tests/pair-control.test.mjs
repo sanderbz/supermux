@@ -9,12 +9,13 @@ const server='https://server.example',site='https://one.example',other='https://
 let generation=0;
 async function fixture(){
  const local={},session={},tabs=new Map([[1,{id:1,url:site+'/page',title:'One'}],[2,{id:2,url:other+'/page',title:'Two'}]]);
- const attached=[],created=[],injected=[],activated=[],sockets=[],auths=[];let handler,seq=0;
+ const detached=[],attached=[],created=[],injected=[],activated=[],sockets=[],auths=[],popups=[],icon=new Map();let handler,seq=0;
+ const setIcon=key=>async value=>{icon.set(value.tabId,{...icon.get(value.tabId),[key]:value[key]});};
  const store=map=>({setAccessLevel:async()=>{},get:async key=>key===null?map:{[key]:map[key]},set:async value=>Object.assign(map,value),remove:async key=>{for(const k of [key].flat())delete map[k];}});
  class Socket{
   readyState=0;
   constructor(url){this.url=url;sockets.push(this);queueMicrotask(()=>{this.readyState=1;this.onopen?.();});}
-  send(payload){const frame=JSON.parse(payload);if(frame.type==='auth'){auths.push(frame);queueMicrotask(()=>this.onmessage?.({data:JSON.stringify({type:'ready',lease_id:frame.lease_id,connection_id:'connection-'+sockets.length})}));}}
+  send(payload){const frame=JSON.parse(payload);if(frame.type==='auth'){auths.push(frame);queueMicrotask(()=>this.onmessage?.({data:JSON.stringify({type:'ready',lease_id:frame.lease_id,connection_id:'connection-'+sockets.length,...(frame.binding_id.startsWith('all-')?{scope:'all',expires_at:Date.now()+86400000}:{})})}));}}
   close(){this.readyState=3;queueMicrotask(()=>this.onclose?.());}
  }
  Object.defineProperty(globalThis,'crypto',{value:webcrypto,configurable:true});
@@ -27,12 +28,12 @@ async function fixture(){
   tabs:{onRemoved:event(),onUpdated:event(),
    async get(id){const tab=tabs.get(id);if(!tab)throw new Error('No tab with id: '+id);return {...tab};},
    async create(value){created.push(value.url);return {id:99,...value};},
-   async update(id,value){activated.push({id,...value});return tabs.get(id);},
+   async update(id,value){if(!("autoDiscardable" in value))activated.push({id,...value});return tabs.get(id);},
    async query(){return [];},
    async sendMessage(_id,message){return message.type==='control.prepare'?{ok:true}:undefined;}},
-  debugger:{onEvent:event(),onDetach:event(),async attach(target){attached.push(target.tabId);},async detach(){},
+  debugger:{onEvent:event(),onDetach:event(),async attach(target){attached.push(target.tabId);},async detach(target){detached.push(target.tabId);},
    async sendCommand(_target,method){return method==='Page.getFrameTree'?{frameTree:{frame:{id:'main',url:site+'/page',loaderId:'doc'}}}:{};}},
-  action:{onClicked:event(),setBadgeText:async()=>{},setTitle:async()=>{}},commands:{onCommand:event()},
+  action:{onClicked:event(),setBadgeText:setIcon('text'),setTitle:setIcon('title'),setPopup:setIcon('popup'),setBadgeBackgroundColor:setIcon('color'),async openPopup(value){popups.push(value);}},commands:{onCommand:event()},
  };
  globalThis.fetch=async(url,init)=>{
   if(url.endsWith('/pairings')){const origin=JSON.parse(init.body).origin,id='pair-'+(++seq);return {ok:true,json:async()=>({ok:true,data:{id,code:'1234',poll_token:'private-poll-'+seq,origin}})};}
@@ -50,7 +51,7 @@ async function fixture(){
  const from=new URL(created.at(-1)).searchParams.get('from');
  assert.match(from,/^[0-9a-f-]{36}$/);
  const begin=async(origin=site)=>{assert.equal((await rpc('pair.start',{site:origin,from})).ok,true);const polled=await rpc('pair.poll',{site:origin,from});assert.equal(polled.data.status,'awaiting-confirmation');return polled.data;};
- return {local,session,tabs,attached,created,injected,activated,sockets,auths,rpc,from,begin,options};
+ return {local,session,tabs,attached,detached,created,injected,activated,sockets,auths,popups,icon,rpc,from,begin,options};
 }
 
 test('one click confirms the shown agent and origin and starts control on the originating tab',async()=>{
@@ -68,15 +69,56 @@ test('one click confirms the shown agent and origin and starts control on the or
  assert.deepEqual(confirmed.data.control,{state:'active'});
  assert.deepEqual(f.attached,[1],'debugger attached to the originating tab only');
  assert.equal(f.auths.length,1);assert.equal(f.auths[0].origin,site);assert.equal(f.auths[0].binding_id,'binding-1');assert.equal(f.auths[0].token,'private-binding-1');
- assert.ok(f.injected.some(i=>i.tabId===1&&i.files.includes('control-ui.js')),'the Stop pill is shown on that tab');
+ assert.deepEqual(f.injected,[],'nothing is drawn on the page');
+ assert.equal(f.icon.get(1).popup,'control.html','the toolbar popup offers Stop on that tab');
+ assert.equal(f.icon.get(1).text,'ON');assert.equal(f.icon.get(1).color,'#1f5f3a');assert.match(f.icon.get(1).title,/Agent 1 controls this tab \(this website\)/);
  assert.deepEqual(f.activated,[{id:1,active:true}]);
  assert.equal(JSON.stringify(confirmed).includes('private-'),false);
  // The arming nonce is single-use: it cannot start control a second time.
  assert.equal((await f.rpc('connection.get',{site,from:f.from})).data.control_tab,false);
- // The pill stays the one-click path for later reconnects.
- const status=await f.rpc('control.status',{},{id:'pair-control',tab:{...f.tabs.get(1)},frameId:0,url:site+'/page'});
- assert.equal(status.data.state,'active');
- await f.rpc('control.stop',{},{id:'pair-control',tab:{...f.tabs.get(1)},frameId:0,url:site+'/page'});
+ // The toolbar popup is the one-click path for later reconnects; the page has none.
+ const popup={id:'pair-control',url:'chrome-extension://pair-control/control.html?tab=1'};
+ const status=await f.rpc('popup.status',{tabId:1},popup);
+ assert.equal(status.data.state,'active');assert.equal(status.data.session_label,'Agent 1');assert.equal(status.data.scope,'origin');assert.equal(status.data.regular,true);
+ assert.equal(JSON.stringify(status).includes('private-'),false);
+ const fromPage=await f.rpc('control.stop',{},{id:'pair-control',tab:{...f.tabs.get(1)},frameId:0,url:site+'/page'});
+ assert.equal(fromPage.ok,false,'a page can no longer start or stop control');
+ for(const sender of [f.options(),{id:'other-extension',url:'chrome-extension://pair-control/control.html'},{id:'pair-control',url:'chrome-extension://pair-control/control.js'}]){
+  const refused=await f.rpc('popup.stop',{tabId:1},sender);assert.equal(refused.ok,false);assert.match(refused.error,/toolbar popup/);
+ }
+ assert.equal((await f.rpc('popup.status',{tabId:1},popup)).data.state,'active');
+ const stopped=await f.rpc('popup.stop',{tabId:1},popup);
+ assert.equal(stopped.ok,true);assert.equal(stopped.data.state,'idle');assert.deepEqual(f.detached,[1]);
+ assert.equal(f.icon.get(1).text,'','badge cleared');assert.equal(f.icon.get(1).popup,'control.html','a paired tab keeps its popup');
+ const again=await f.rpc('popup.start',{tabId:1},popup);
+ assert.equal(again.ok,true,again.error);assert.equal(again.data.state,'active');assert.deepEqual(f.attached,[1,1]);assert.equal(f.icon.get(1).text,'ON');
+ assert.equal((await f.rpc('popup.stop',{tabId:1},popup)).data.state,'idle');
+ // An unpaired tab cannot be controlled from the popup either.
+ const unpaired=await f.rpc('popup.start',{tabId:2},popup);assert.equal(unpaired.ok,false);assert.match(unpaired.error,/Connect this website/);
+ assert.equal((await f.rpc('popup.status',{tabId:2},popup)).data.paired,false);
+ assert.equal((await f.rpc('popup.start',{tabId:42},popup)).ok,false);
+ assert.deepEqual(f.attached,[1,1]);
+ // "Annotate this page" runs what a plain icon click does.
+ assert.equal((await f.rpc('popup.annotate',{tabId:1},popup)).ok,true);
+ assert.deepEqual(f.injected,[{tabId:1,files:['content.js']}]);assert.equal(f.session.annotationTabs[1],site+'/page');
+ // "Change agent / settings" opens settings armed for this tab.
+ assert.equal((await f.rpc('popup.settings',{tabId:1},popup)).ok,true);
+ const settings=new URL(f.created.at(-1));assert.equal(settings.searchParams.get('site'),site);assert.match(settings.searchParams.get('from'),/^[0-9a-f-]{36}$/);
+ assert.equal(f.session.pairingTabs[settings.searchParams.get('from')].tabId,1);
+});
+
+test('a toolbar click on a paired tab opens the control popup; elsewhere it annotates',async()=>{
+ const f=await fixture();const proposal=await f.begin();
+ assert.equal((await f.rpc('pair.confirm',{site,from:f.from,id:proposal.id,binding_id:proposal.binding.id,server_origin:server})).ok,true);
+ f.injected.length=0;
+ const click=tab=>globalThis.chrome.action.onClicked.listeners[0]({...tab,windowId:5});
+ await click(f.tabs.get(1));await new Promise(r=>setTimeout(r,10));
+ assert.deepEqual(f.popups,[{windowId:5}]);assert.equal(f.icon.get(1).popup,'control.html');assert.deepEqual(f.injected,[]);
+ await click(f.tabs.get(2));await new Promise(r=>setTimeout(r,10));
+ assert.deepEqual(f.popups,[{windowId:5}]);assert.deepEqual(f.injected,[{tabId:2,files:['content.js']}]);assert.equal(f.icon.get(2)?.popup,undefined);
+ // Without openPopup (older Chrome) the first click still annotates.
+ delete globalThis.chrome.action.openPopup;await click(f.tabs.get(1));await new Promise(r=>setTimeout(r,10));
+ assert.deepEqual(f.injected.at(-1),{tabId:1,files:['content.js']});
 });
 
 test('a tab that navigated away is not armed; the binding is still confirmed',async()=>{
@@ -139,4 +181,32 @@ test('All websites: the scope is requested only on demand, checked on every step
  // A server without scope support answers an All websites request plainly.
  globalThis.fetch=async()=>new Response(JSON.stringify({ok:false,error:'unknown field `scope`'}),{status:422,headers:{'Content-Type':'application/json'}});
  const old=await f.rpc('pair.start',{site,scope:'all'});assert.equal(old.ok,false);assert.match(old.error,/does not support All websites/);
+});
+
+test('the toolbar popup switches the owner pairing to All websites in one click and starts control there',async()=>{
+ const f=await fixture();const proposal=await f.begin();
+ assert.equal((await f.rpc('pair.confirm',{site,from:f.from,id:proposal.id,binding_id:proposal.binding.id,server_origin:server})).ok,true);
+ const popup={id:'pair-control',url:'chrome-extension://pair-control/control.html?tab=1'},requests=[],previous=globalThis.fetch;
+ const json=(status,body)=>({ok:status<400,status,json:async()=>body});
+ globalThis.fetch=async(url,init)=>{
+  if(url.endsWith('/all-sites')){requests.push({url,auth:init.headers.Authorization,method:init.method});return json(200,{ok:true,data:{id:'all-1',origin:site,session:'agent-1',session_label:'Agent 1',company_id:1,scope:'all',expires_at:Math.floor(Date.now()/1000)+86400,owner_paired:true,token:'private-all-token-0123456789abcdef0123'}});}
+  return previous(url,init);
+ };
+ try{
+  assert.equal((await f.rpc('popup.status',{tabId:1},popup)).data.scope,'origin');
+  // Only the toolbar popup may ask.
+  assert.equal((await f.rpc('popup.allSites',{tabId:1},f.options())).ok,false);assert.equal(requests.length,0);
+  const result=await f.rpc('popup.allSites',{tabId:1},popup);
+  assert.equal(result.ok,true,result.error);assert.equal(result.data.state,'active');assert.equal(result.data.scope,'all');
+  assert.deepEqual(requests,[{url:server+'/api/browser/bindings/binding-1/all-sites',auth:'Bearer private-binding-1',method:'POST'}]);
+  assert.equal(f.auths.at(-1).binding_id,'all-1');assert.equal(f.auths.at(-1).token,'private-all-token-0123456789abcdef0123');
+  assert.equal(f.local.connection.bindings[site].scope,'all');assert.equal(JSON.stringify(result).includes('private-'),false);
+  assert.equal(f.icon.get(1).color,'#c62828','red All websites badge');
+  // A server without the endpoint, or one that refuses: a clear message, nothing stored.
+  globalThis.fetch=async(url,init)=>url.endsWith('/all-sites')?json(404,{ok:false,error:'not found'}):previous(url,init);
+  const old=await f.rpc('popup.allSites',{tabId:1},popup);assert.equal(old.ok,false);assert.match(old.error,/Update Supermux/);
+  globalThis.fetch=async(url,init)=>url.endsWith('/all-sites')?json(403,{ok:false,error:'only a pairing the Supermux owner made can switch to All websites'}):previous(url,init);
+  const refused=await f.rpc('popup.allSites',{tabId:1},popup);assert.equal(refused.ok,false);assert.match(refused.error,/owner/);
+  assert.equal(f.local.connection.bindings[site].id,'all-1');
+ }finally{globalThis.fetch=previous;await f.rpc('popup.stop',{tabId:1},popup);}
 });

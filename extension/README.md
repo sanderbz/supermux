@@ -40,6 +40,7 @@ npm run build
 npm test
 npm run test:e2e
 npm run test:control
+npm run test:robust
 npm run showcase
 ```
 
@@ -51,8 +52,29 @@ The showcase command opens a local example website, annotates it with the built 
 
 ## Browser control
 
-Chrome 125 or newer is required. Right after pairing, **Connect and allow control** does this for the tab you paired from. Later, on a paired website, click **Allow control** to attach Chrome’s debugger to that tab. The connected agent can inspect the page and run trusted clicks, typing, keys, scrolling, same-site navigation and page JavaScript. Screenshots are taken only when requested. **Stop** detaches control; changing the website, connected agent or server also ends the grant. The owner can instead pair **All websites** (red confirmation, 24-hour hard expiry, blocklist of account, payment, bank, government and password-manager sites plus the Supermux server itself); see `docs/BROWSER_FEEDBACK.md`. An interrupted batch is not replayed automatically.
+Chrome 125 or newer is required. Right after pairing, **Connect and allow control** does this for the tab you paired from. Later, on a paired website, click the Supermux toolbar icon: its popup shows the connected agent, the scope (**This website** or **All websites · until …**), the state and the last reason control ended, and offers **Allow control** to attach Chrome’s debugger to that tab, **Annotate this page** and **Change agent / settings**. The connected agent can inspect the page and run trusted clicks, typing, keys, scrolling, same-site navigation and page JavaScript. Screenshots are taken only when requested. **Stop** in the same popup detaches control, and so does **Cancel** in Chrome’s own “is being debugged” bar; changing the website, connected agent or server also ends the grant.
+
+Since 0.5.0 the extension draws nothing on the page for browser control. Chrome’s debugging bar is the on-page signal; the toolbar icon shows an **ON** badge while control runs (red for All websites, dark green for one website) and its tooltip names the agent and scope. On a tab of a paired (or controlled) website a click on the icon opens that popup instead of the annotation overlay; on every other tab it still opens the overlay, and **Alt Shift A** always annotates. The owner can instead pair **All websites** in one click (24-hour hard expiry, blocklist of account, payment, bank, government and password-manager sites plus the Supermux server itself): choosing it requests the code at once and control starts as soon as the owner claims it. On a tab with a pairing the owner made, the popup's **All websites · 24 h** turns it into All websites for 24 hours without a code; see `docs/BROWSER_FEEDBACK.md`. An interrupted batch is not replayed automatically.
+
+Since 0.5.1 control heals itself. A debugger detach other than Chrome's **Cancel** re-attaches (at most three times a minute), a replaced tab keeps control, and a dropped WebSocket reconnects with backoff for about a minute under the same lease, so a current server keeps the agent's target. Popups and new tabs the controlled tab opens are controlled too, as their own targets naming their opener (any allowed website for All websites, the same website otherwise); closing one ends only that one. Against an older server the extension still works: a reconnect gets a new target, and popups are not controlled.
 
 The existing website/company/agent binding supplies authority. Each activation gets a new target, so a previous tab grant cannot silently move to another tab. Control includes page JavaScript; it is not a network sandbox. Pairing and bearer tokens remain in the extension worker.
 
-`npm run test:control` runs a disposable local React page through the production extension in real Chromium. It verifies native Allow/Stop, trusted input, nested frames, stale references, navigation, screenshot scroll offsets and cancellation, then reports 20 alternating local batch-versus-separate trials. The benchmark reports request/result counts and UTF-8 command, progress and result bytes; it does not simulate remote latency. The script captures `docs/screenshots/browser-control.png`.
+`npm run test:control` runs a disposable local React page through the production extension in real Chromium. It verifies Allow/Stop through the toolbar popup page, the badge, that nothing covers a page button in the top-right corner, a debugger detach healing three times and the fourth within a minute ending control, trusted input, nested frames, stale references, navigation, screenshot scroll offsets and cancellation, then reports 20 alternating local batch-versus-separate trials. The benchmark reports request/result counts and UTF-8 command, progress and result bytes; it does not simulate remote latency. The script captures `docs/screenshots/browser-control.png`.
+
+`npm run test:robust` runs local fixture websites in real Chromium (host names mapped to 127.0.0.1): a one-website pairing that does not follow a popup to another website, one-click **All websites · 24 h** in the popup, a 302 chain across three hosts in the controlled tab, a login popup that redirects across three hosts, posts back to its opener and closes itself, a popup landing on a blocked site (never attached) and one redirecting there later (ends only itself), and a WebSocket dropped by the server, also while it refuses connections for a few seconds, reconnecting to the same target.
+
+## Connect: address + code
+
+There is one way to connect, and one mode: **all your agents**.
+
+1. In Supermux, open **Chrome** in any chat. It shows this server's address and a six-digit code (only the owner sees a code).
+2. In the extension settings, enter that address and code, then click **Connect**. That's it. For a second server, such as Strato, do the same with its address and code.
+
+After that, every agent on that server can use this Chrome:
+- **Tabs:** `browser_connected_tabs` lists the open tabs. `browser_tab` (or `supermux-browser use <tab_id|host>` and `open <url>`) picks one up or opens a new background tab. A tab keeps the same target while it is open.
+- **Repair:** after a dropped connection, a discarded tab, a server restart or a batch that hung past its timeout, the next batch on that target works again.
+- **Chrome not connected:** the agent gets a clear error, and the owner gets one push per outage.
+- **Feedback:** annotation feedback goes to the chat that showed the code.
+
+**Always on, no setting:** the blocklist (accounts, payments, banks, government, password managers and Supermux itself), Chrome's debugging bar on a controlled tab, **Stop** in the toolbar popup, and **Disconnect** in the settings or in Supermux.

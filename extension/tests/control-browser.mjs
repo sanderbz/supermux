@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:http';
 import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
+import {openPopup,press as pressPopup,control,icon,cornerIsFree} from './helpers/control-popup.mjs';
 const {wsServer:WebSocketServer}=createRequire(import.meta.url)('../../web/node_modules/playwright-core/lib/utilsBundle.js');
 const stage=name=>console.log('control fixture:',name);
 const profile=await mkdtemp(join(tmpdir(),'supermux-control-'));
@@ -45,13 +46,18 @@ try {
   stage('launch');context=await chromium.launchPersistentContext(profile,{channel:'chromium',headless:process.env.HEADED!=='1',args:[`--disable-extensions-except=${extension}`,`--load-extension=${extension}`],viewport:{width:1440,height:960}});
   stage('page');const worker=context.serviceWorkers()[0]||await context.waitForEvent('serviceworker');const page=await context.newPage();await page.goto(site);await page.locator('#approve').waitFor();
   stage('inject');const tabId=await worker.evaluate(async({site,url})=>{const [tab]=await chrome.tabs.query({url});await chrome.storage.local.set({connection:{origin:site,epoch:'fixture-epoch',bindings:{[site]:{id:'fixture-binding',token:'synthetic-control-token',session:'release-agent',session_label:'Release agent',company_label:'Example company'}},pending:{}}});await chrome.storage.session.set({annotationTabs:{[tab.id]:tab.url}});await chrome.scripting.executeScript({target:{tabId:tab.id},files:['content.js']});return tab.id;},{site,url:page.url()});
-  await page.locator('[data-supermux-control]').waitFor();const cdp=await context.newCDPSession(page);
-  function hostNode(node,attribute='data-supermux-control'){if(node.attributes?.includes(attribute))return node;for(const child of [...(node.children||[]),...(node.shadowRoots||[])]){const found=hostNode(child,attribute);if(found)return found;}}
+  // Nothing is drawn on the page for control: a paired tab gets the toolbar popup instead.
+  await until(async()=>assert.equal((await icon(worker,tabId)).popup,'control.html'),'toolbar popup on the paired tab');
+  assert.equal(await page.evaluate(()=>!!document.querySelector('[data-supermux-control]')),false);
+  const cdp=await context.newCDPSession(page);const popup=await openPopup(context,worker,tabId);await page.bringToFront();
+  function hostNode(node,attribute='data-supermux-overlay'){if(node.attributes?.includes(attribute))return node;for(const child of [...(node.children||[]),...(node.shadowRoots||[])]){const found=hostNode(child,attribute);if(found)return found;}}
   async function ui(fn,arg,attribute){const {root}=await cdp.send('DOM.getDocument',{depth:-1,pierce:true});const shadow=hostNode(root,attribute)?.shadowRoots?.[0];assert.ok(shadow);const {object}=await cdp.send('DOM.resolveNode',{nodeId:shadow.nodeId});try{const value=await cdp.send('Runtime.callFunctionOn',{objectId:object.objectId,functionDeclaration:`function(arg){return (${fn.toString()})(this,arg)}`,arguments:[{value:arg??null}],returnByValue:true,awaitPromise:true});assert.equal(value.exceptionDetails,undefined);return value.result.value;}finally{await cdp.send('Runtime.releaseObject',{objectId:object.objectId});}}
-  async function press(action){const p=await ui((root,action)=>{const b=root.querySelector(`[data-action="${action}"]`),r=b?.getBoundingClientRect();return r?{x:r.x+r.width/2,y:r.y+r.height/2}:null;},action);assert.ok(p,action);await page.mouse.click(p.x,p.y);}
+  const press=action=>pressPopup(popup,page,action);
   stage('immediate annotation persistence');await page.locator('#approve').click();
   const editorPoint=await ui(root=>{const r=root.querySelector('.editor textarea').getBoundingClientRect();return{x:r.x+40,y:r.y+30};},null,'data-supermux-overlay');await page.mouse.click(editorPoint.x,editorPoint.y);await page.keyboard.insertText('Keep this label clear.');
-  stage('allow');await press('allow');await until(async()=>{assert.ok(socket);assert.equal(await ui(root=>root.querySelector('.stop')?.textContent),'Stop');},'native Allow control');
+  stage('allow');await press('allow');await until(async()=>{assert.ok(socket);assert.equal(await control(popup),'Stop');},'popup Allow control');
+  await until(async()=>assert.deepEqual(await icon(worker,tabId),{text:'ON',popup:'control.html',color:'31,95,58',title:'Supermux: Release agent controls this tab (this website)'}),'badge while control is on');
+  stage('page corner stays free');await cornerIsFree(page);
   const persisted=await worker.evaluate(async()=>Object.entries(await chrome.storage.local.get(null)).find(([key])=>key.startsWith('draft:'))?.[1]);assert.equal(persisted.draft.notes[0].text,'Keep this label clear.','Allow flushes latest annotation before agent commands');
   stage('snapshot');const [snapshot]=await okay([{action:'snapshot'}]);assert.ok(snapshot.nodes.some(n=>n.name==='Release name'));assert.ok(!snapshot.nodes.some(n=>/Allow control|Stop|Page annotation|Pick an element/.test(n.name)),'own controls excluded');
   stage('trusted input');const [clicked,filled,value]=await okay([{action:'click',selector:'#approve'},{action:'fill',selector:'#name',text:'October release'},{action:'evaluate',expression:'({clicks:document.querySelector("#click-count").textContent,name:document.querySelector("#name-state").textContent,clickTrusted,inputTrusted})'}]);
@@ -81,9 +87,12 @@ try {
   const crossResults=await okay([{action:'click',selector:'#cross-input',frame:crossFrame.id},{action:'fill',selector:'#cross-input',frame:crossFrame.id,text:'Cross-process edit'},{action:'evaluate',frame:crossFrame.id,expression:'({value:document.querySelector("input").value,trusted:frameTrusted})'},{action:'click',selector:'#frame-input',frame:nestedFrame.id},{action:'fill',selector:'#frame-input',frame:nestedFrame.id,text:'Nested edit'},{action:'evaluate',frame:nestedFrame.id,expression:'({value:document.querySelector("input").value,trusted:frameTrusted})'}]);
   assert.deepEqual(crossResults[2],{value:'Cross-process edit',trusted:true});assert.deepEqual(crossResults[5],{value:'Nested edit',trusted:true});
   await page.evaluate(()=>document.querySelector('#cross-frame').remove());await page.evaluate(()=>scrollTo(0,0));
-  const priorLease=auth.lease_id;await press('stop');await until(async()=>assert.equal(await ui(root=>root.querySelector('.allow')?.textContent),'Allow control'),'Stop');socket=null;await press('allow');await until(async()=>{assert.ok(socket);assert.notEqual(auth.lease_id,priorLease);},'rapid Stop then Allow');await okay([{action:'evaluate',expression:'document.title'}]);
+  const priorLease=auth.lease_id;await press('stop');await until(async()=>assert.equal(await control(popup),'Allow control'),'Stop');
+  await until(async()=>assert.equal((await icon(worker,tabId)).text,''),'badge cleared after Stop');assert.equal(await worker.evaluate(async id=>chrome.debugger.sendCommand({tabId:id},'Runtime.evaluate',{expression:'1'}).then(()=>true,()=>false),tabId),false,'debugger detached');socket=null;await press('allow');await until(async()=>{assert.ok(socket);assert.notEqual(auth.lease_id,priorLease);},'rapid Stop then Allow');await okay([{action:'evaluate',expression:'document.title'}]);
   stage('navigation');const [nav,title]=await okay([{action:'navigate',url:site+'/next'},{action:'evaluate',expression:'document.title'}]);assert.equal(title,'Next document');
-  await okay([{action:'back'}]);await page.locator('#approve').waitFor();await page.locator('[data-supermux-control]').waitFor();
+  await okay([{action:'back'}]);await page.locator('#approve').waitFor();
+  await until(async()=>assert.deepEqual(await icon(worker,tabId).then(i=>[i.text,i.popup]),['ON','control.html']),'toolbar state re-applied after navigation');
+  await cornerIsFree(page);
   // A genuine reload reopens the annotation extension; its saved draft must survive takeover navigation.
   await worker.evaluate(async id=>{await chrome.scripting.executeScript({target:{tabId:id},files:['content.js']});},tabId);
   await until(async()=>assert.equal(await ui(root=>root.querySelector('button.pin')?.textContent,null,'data-supermux-overlay'),'1'),'restored annotation after navigation');
@@ -103,9 +112,26 @@ try {
   await page.evaluate(()=>{document.querySelector('#click-count').textContent='2';});
   await mkdir(fileURLToPath(new URL('../../docs/screenshots/',import.meta.url)),{recursive:true});await page.evaluate(()=>document.activeElement?.blur());await page.screenshot({path:fileURLToPath(new URL('../../docs/screenshots/browser-control.png',import.meta.url))});
   const screenshotFile=fileURLToPath(new URL('../../docs/screenshots/browser-control.png',import.meta.url));
-  stage('immediate SPA Stop');await okay([{action:'evaluate',expression:'history.pushState({},"","/spa-route");location.pathname'}]);await press('stop');await until(async()=>assert.equal(await ui(root=>root.querySelector('.allow')?.textContent),'Allow control'),'native Stop immediately after SPA navigation');socket=null;await press('allow');await until(async()=>assert.ok(socket,await ui(root=>root.querySelector('.message')?.textContent)),'Allow again on SPA route');await okay([{action:'evaluate',expression:'document.title'}]);
+  stage('immediate SPA Stop');await okay([{action:'evaluate',expression:'history.pushState({},"","/spa-route");location.pathname'}]);await press('stop');await until(async()=>assert.equal(await control(popup),'Allow control'),'popup Stop immediately after SPA navigation');socket=null;await press('allow');await until(async()=>assert.ok(socket,await popup.locator('#message').textContent()),'Allow again on SPA route');await okay([{action:'evaluate',expression:'document.title'}]);
   stage('cancel and no replay');const pendingAction=call([{action:'evaluate',expression:'new Promise(r=>{window.actionStarted=true;setTimeout(()=>r(1),250);})'},{action:'evaluate',expression:'window.mustNotRun=true'}],2000);
-  await page.waitForFunction(()=>window.actionStarted===true);await press('stop');await until(async()=>assert.equal(await ui(root=>root.querySelector('.allow')?.textContent),'Allow control'),'Stop during pending action');await new Promise(r=>setTimeout(r,350));assert.equal(await page.evaluate(()=>window.mustNotRun),undefined,'Stop prevents later step');
+  await page.waitForFunction(()=>window.actionStarted===true);await press('stop');await until(async()=>assert.equal(await control(popup),'Allow control'),'Stop during pending action');await new Promise(r=>setTimeout(r,350));assert.equal(await page.evaluate(()=>window.mustNotRun),undefined,'Stop prevents later step');
   pendingAction.catch(()=>{});for(const entry of pending.values()){clearTimeout(entry.timer);entry.reject(new Error('Stopped fixture batch'));}pending.clear();
-  console.log(JSON.stringify({screenshot:screenshotFile,passed:'real Allow/Stop, trusted React click/fill, nonzero-offset iframe, delayed navigation, screenshot, lease renewal',benchmark:{batch:stats(true),separate:stats(false)},progress_frames:progressCount}));
+  stage('Chrome detach heals');socket=null;await press('allow');await until(async()=>{assert.ok(socket);assert.equal(await control(popup),'Stop');},'Allow after Stop');
+  // Chrome's "is being debugged" Cancel fires onDetach(canceled_by_user) and
+  // ends control (unit-tested). Any other detach re-attaches. Here the debugger
+  // is detached from a privileged context (the extension's own worker), which
+  // Chrome does not report to onDetach: the next command finds it detached.
+  const healedSocket=socket,healedLease=auth.lease_id;
+  for(let round=1;round<=3;round++){
+    await worker.evaluate(id=>chrome.debugger.detach({tabId:id}),tabId);
+    const failed=await call([{action:'evaluate',expression:'1'}]);assert.equal(failed.ok,false);assert.equal(failed.error.code,'debugger_detached',JSON.stringify(failed.error));
+    const healed=await okay([{action:'evaluate',expression:'document.title'},{action:'click',selector:'#approve'}]);assert.equal(healed[0],'Release checklist');
+    assert.equal(socket,healedSocket,'the same WebSocket');assert.equal(auth.lease_id,healedLease,'the same lease');
+    assert.equal(await control(popup),'Stop');assert.equal((await icon(worker,tabId)).text,'ON');
+  }
+  stage('Chrome detaching again and again ends control');
+  await worker.evaluate(id=>chrome.debugger.detach({tabId:id}),tabId);
+  const afterDetach=call([{action:'evaluate',expression:'1'}]);afterDetach.catch(()=>{});
+  await until(async()=>{assert.equal(await control(popup),'Allow control');assert.match(await popup.locator('#message').textContent(),/kept detaching/);assert.equal((await icon(worker,tabId)).text,'');},'repeated Chrome detach ends control');
+  console.log(JSON.stringify({screenshot:screenshotFile,passed:'popup Allow/Stop, free page corner, badge, Chrome detach heals 3x then ends, trusted React click/fill, nonzero-offset iframe, delayed navigation, screenshot, lease renewal',benchmark:{batch:stats(true),separate:stats(false)},progress_frames:progressCount}));
 }finally{stage('cleanup');for(const wait of pending.values())clearTimeout(wait.timer);await context?.close();for(const client of wss?.clients||[])client.terminate();wss?.close();server?.closeAllConnections();await new Promise(r=>server?.close(r)||r());await rm(profile,{recursive:true,force:true});}
