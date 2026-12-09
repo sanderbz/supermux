@@ -9164,7 +9164,7 @@ mod write_runtime_tests {
                         original.to_string()
                     };
                     let hinted = if connected {
-                        format!("{base}\n\nBrowser control: supermux-browser list.")
+                        format!("{base}\n\n{}", crate::browser_feedback::control::HINT)
                     } else {
                         base.clone()
                     };
@@ -9280,7 +9280,7 @@ mod write_runtime_tests {
                     "keep newline\n"
                 )
                 .await,
-                "keep newline\n\n\nBrowser control: supermux-browser list."
+                format!("keep newline\n\n\n{}", crate::browser_feedback::control::HINT)
             );
             let rt = StubRuntime::simulating(provider, false, false);
             rt.simulation.lock().unwrap().as_mut().unwrap().draft =
