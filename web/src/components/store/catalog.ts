@@ -219,6 +219,7 @@ export const CURATED_FALLBACK: ConnectorCard[] = [
       },
       { name: 'browser_navigate', description: 'Open a URL in the shared browser and wait for it to load.' },
       { name: 'browser_click', description: 'Click an element (CSS selector) or viewport coordinates.' },
+      { name: 'browser_type', description: 'Type into a field, or pick a dropdown option.' },
       { name: 'browser_read', description: 'Read the page — visible text or HTML, whole page or one element.' },
       { name: 'browser_screenshot', description: 'See the viewport as an image.' },
       {

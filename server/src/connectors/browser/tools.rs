@@ -105,7 +105,7 @@ pub struct ToolBody {
     /// The supermux session name (`$SUPERMUX_SESSION`); scopes the token check
     /// AND names the browser context to drive.
     pub session: String,
-    /// `navigate` | `click` | `read` | `screenshot` | `request_human_takeover`
+    /// `navigate` | `click` | `type` | `read` | `screenshot` | `request_human_takeover`
     /// | `list_tabs`.
     pub tool: String,
     /// The tool's arguments (shape per tool).
@@ -129,10 +129,14 @@ async fn tool_handler(
     // precede legacy connector grants and lazy headless-browser creation.
     if matches!(
         body.tool.as_str(),
-        "extension_list" | "actions" | "cancel_actions"
+        "extension_list" | "actions" | "cancel_actions" | "tab" | "field_to_file"
     ) {
         let result = if body.tool == "extension_list" {
             crate::browser_feedback::control::list(&state, &body.session).await?
+        } else if body.tool == "tab" {
+            crate::browser_feedback::hub::tab(&state, &body.session, &body.args).await?
+        } else if body.tool == "field_to_file" {
+            crate::browser_feedback::secret::field_to_file(&state, &body.session, &body.args).await?
         } else if body.tool == "cancel_actions" {
             crate::browser_feedback::control::cancel_actions(&state, &body.session, &body.args)
                 .await?
@@ -200,6 +204,7 @@ async fn tool_handler(
     let result = match body.tool.as_str() {
         "navigate" => navigate(&target, args).await,
         "click" => click(target.page(), args).await,
+        "type" => type_text(&target, args).await,
         "read" => read(target.page(), args).await,
         "screenshot" => screenshot(target.page(), args).await,
         "request_human_takeover" => takeover(&state, &body.session, &target, args).await,
@@ -442,6 +447,7 @@ async fn audit_tab_call(state: &AppState, session: &str, tool: &str, tab_id: &st
     let action = match tool {
         "navigate" => "browser.navigate",
         "click" => "browser.click",
+        "type" => "browser.type",
         "read" => "browser.read",
         "screenshot" => "browser.screenshot",
         "request_human_takeover" => "browser.takeover",
@@ -449,11 +455,15 @@ async fn audit_tab_call(state: &AppState, session: &str, tool: &str, tab_id: &st
     };
     let (selector, _) = clip(str_arg(args, "selector").unwrap_or_default(), 200);
     let (url, _) = clip(str_arg(args, "url").unwrap_or_default(), 500);
-    let detail = json!({
+    let mut detail = json!({
         "tool": tool,
         "url": url,
         "selector": selector,
     });
+    // What was typed can be a secret; the ledger keeps only its length.
+    if let Some(text) = args.get("text").and_then(Value::as_str) {
+        detail["chars"] = json!(text.chars().count());
+    }
     if let Err(e) = crate::db::audit::log(
         &state.pool,
         &format!("agent:{session}"),
@@ -495,16 +505,37 @@ pub(super) fn browser_err(e: BrowserError) -> AppError {
         BrowserError::OriginNotAllowed { .. } => AppError::Forbidden(e.to_string()),
         // Honest expiry: a distinct, actionable 409 the agent can report.
         BrowserError::TabNeedsLogin { .. } => AppError::Conflict(e.to_string()),
+        // A state of the page, not a broken browser: the human answers it in
+        // the tab, then the same call works.
+        BrowserError::DialogOpen => AppError::Conflict(e.to_string()),
         BrowserError::ProfileLocked { .. } => AppError::Conflict(e.to_string()),
+        // **No browser to drive** — not installed, would not start, gone away,
+        // or not answering. That is a fact about this host, not a supermux bug,
+        // so it is a 503 with a stable code and a sentence a person can act on,
+        // never the opaque 500 it used to be (which also hid the reason).
         BrowserError::ChromeMissing(_)
         | BrowserError::Launch(_)
         | BrowserError::Transport(_)
-        | BrowserError::Protocol { .. }
         | BrowserError::Timeout(_)
-        | BrowserError::Evaluate(_)
-        | BrowserError::ShuttingDown => AppError::Internal(anyhow::anyhow!(e.to_string())),
+        | BrowserError::ShuttingDown => AppError::Unavailable {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            code: BROWSER_UNAVAILABLE,
+            message: format!("the browser is not available on this server: {e}"),
+        },
+        // The browser IS there but refused the command or the page threw: a bad
+        // answer from the thing upstream, so 502 — still never a 500.
+        BrowserError::Protocol { .. } | BrowserError::Evaluate(_) => AppError::Unavailable {
+            status: axum::http::StatusCode::BAD_GATEWAY,
+            code: BROWSER_ERROR,
+            message: format!("the browser could not do that: {e}"),
+        },
     }
 }
+
+/// Machine code for "there is no working browser on this host" (503).
+pub(super) const BROWSER_UNAVAILABLE: &str = "browser_unavailable";
+/// Machine code for "the browser answered, but with an error" (502).
+pub(super) const BROWSER_ERROR: &str = "browser_error";
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
@@ -656,6 +687,8 @@ async fn enforce_landing_origin(
         {
             let mut result = result;
             if let Some(obj) = result.as_object_mut() {
+                // `type` echoes the field; off the allowlist nothing comes back.
+                obj.remove("value");
                 obj.insert("off_allowlist".into(), json!(true));
                 obj.insert("off_allowlist_host".into(), json!(host));
                 obj.insert(
@@ -701,7 +734,7 @@ fn landing_drift(landed: &str, origins: &[String]) -> Option<String> {
 /// function has never heard of is refused — a new content verb must not be able
 /// to slip past the allowlist by being new.
 fn drift_refuses(tool: &str) -> bool {
-    !matches!(tool, "click" | "request_human_takeover")
+    !matches!(tool, "click" | "type" | "request_human_takeover")
 }
 
 // ── the tools ────────────────────────────────────────────────────────────────
@@ -782,6 +815,153 @@ async fn click(ctx: &AgentContext, args: &Value) -> Result<Value, BrowserError> 
     ctx.click(Actor::Agent, x, y).await?;
     let url = ctx.current_url().await.unwrap_or_default();
     Ok(json!({ "clicked": true, "at": [x, y], "target": via, "url": url }))
+}
+
+/// Ceiling on one `type` call's text — a form field, not a document.
+const MAX_TYPE_CHARS: usize = 16_384;
+
+/// **Typing into a field** (`browser_type`) — fill an input, a textarea, a
+/// contenteditable or a `<select>` in the scratch browser or a lent tab.
+///
+/// Same gates as `click`, and two more of its own:
+/// * the wheel — `ensure_agent` up front, and every keystroke goes through
+///   [`AgentContext::insert_text`] / [`AgentContext::press_key`] as
+///   [`Actor::Agent`], so nothing is typed while the human drives;
+/// * on a lent tab the page must be on the tab's allowlist **before** the first
+///   keystroke. Typing into a page the tab drifted to (an identity provider, a
+///   different service in the same cookie jar) is refused, not annotated.
+///
+/// Text goes in as one `Input.insertText` (what a paste or an IME commit does),
+/// so the page sees real `beforeinput`/`input` events and non-ASCII survives.
+/// `clear` (default true) selects the field's current content first, so the
+/// text replaces it; `key` (Enter, Tab, …) is pressed afterwards.
+async fn type_text(target: &Target, args: &Value) -> Result<Value, BrowserError> {
+    let ctx = target.page();
+    ctx.lock().ensure_agent()?;
+    let bad = |message: String| BrowserError::Protocol {
+        method: "type".into(),
+        message,
+    };
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("missing `text`".into()))?;
+    if text.chars().count() > MAX_TYPE_CHARS {
+        return Err(bad(format!("`text` is longer than {MAX_TYPE_CHARS} characters")));
+    }
+    let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(true);
+    let key = str_arg(args, "key");
+    if let Some(k) = key {
+        if super::context::KeyPress::named(k).is_none() {
+            return Err(bad(format!(
+                "unsupported key '{k}' (Enter, Tab, Escape, Backspace, Arrow keys)"
+            )));
+        }
+    }
+    if let Target::Workspace(tab, origins) = target {
+        let here = ctx.current_url().await.unwrap_or_default();
+        if let Some(host) = landing_drift(&here, origins) {
+            return Err(BrowserError::OriginNotAllowed {
+                tab: tab.id().to_string(),
+                host,
+            });
+        }
+    }
+    let selector = str_arg(args, "selector");
+    let el = match selector {
+        Some(sel) => format!("document.querySelector({})", js_string(sel)),
+        None => "document.activeElement".to_string(),
+    };
+    // Find, scroll into view and focus the field. A `<select>` is filled by
+    // choosing the option whose value or label matches; everything else gets
+    // focus and (with `clear`) its content selected so the text replaces it.
+    let prep = format!(
+        r#"(() => {{ const el = {el}; if (!el || el === document.body) return null;
+  el.scrollIntoView({{block:'center', inline:'center'}});
+  if (el.tagName === 'SELECT') {{
+    const t = {text}; const opts = [...el.options];
+    const o = opts.find(o => o.value === t) || opts.find(o => o.text.trim() === t.trim());
+    if (!o) return {{kind:'select', ok:false, options: opts.slice(0, 50).map(o => o.text.trim())}};
+    if ({clear} && el.multiple) opts.forEach(x => x.selected = false);
+    o.selected = true;
+    el.dispatchEvent(new Event('input', {{bubbles:true}}));
+    el.dispatchEvent(new Event('change', {{bubbles:true}}));
+    return {{kind:'select', ok:true, value:o.value, label:o.text.trim()}};
+  }}
+  el.focus();
+  const r = el.getBoundingClientRect();
+  const focused = document.activeElement === el || el.contains(document.activeElement);
+  return {{kind:'field', focused, x: r.left + r.width/2, y: r.top + r.height/2,
+           password: el.type === 'password'}};
+}})()"#,
+        text = js_string(text),
+        clear = clear,
+    );
+    let found = ctx.evaluate(&prep).await?;
+    if found.is_null() {
+        return Err(BrowserError::Evaluate(match selector {
+            Some(sel) => format!("no element matches selector {sel}"),
+            None => "no field has focus; pass a `selector`".into(),
+        }));
+    }
+    if found["kind"] == "select" {
+        if found["ok"] != true {
+            return Err(BrowserError::Evaluate(format!(
+                "no option matches {text:?}; options: {}",
+                found["options"]
+            )));
+        }
+        if let Some(k) = key {
+            ctx.press_key(Actor::Agent, k).await?;
+        }
+        return Ok(json!({
+            "typed": true, "kind": "select", "value": found["value"], "label": found["label"],
+            "key": key, "url": ctx.current_url().await.unwrap_or_default(),
+        }));
+    }
+    // Not focusable by script (a widget that opens on click): a real click,
+    // like a person would, then whatever has focus takes the text.
+    if found["focused"] != true {
+        let x = found["x"].as_f64().unwrap_or(0.0);
+        let y = found["y"].as_f64().unwrap_or(0.0);
+        ctx.click(Actor::Agent, x, y).await?;
+    }
+    if clear {
+        ctx.evaluate(
+            "(() => { const el = document.activeElement; if (!el) return; \
+             if (typeof el.select === 'function') { el.select(); return; } \
+             if (el.isContentEditable) { const r = document.createRange(); \
+             r.selectNodeContents(el); const s = getSelection(); s.removeAllRanges(); \
+             s.addRange(r); } })()",
+        )
+        .await?;
+    }
+    if text.is_empty() {
+        if clear {
+            ctx.press_key(Actor::Agent, "Backspace").await?;
+        }
+    } else {
+        ctx.insert_text(Actor::Agent, text).await?;
+    }
+    // Echo the field so the agent can see the fill took — never a password.
+    let value = if found["password"] == true {
+        Value::Null
+    } else {
+        let v = ctx
+            .evaluate(
+                "(() => { const el = document.activeElement; if (!el) return null; \
+                 return 'value' in el ? String(el.value) : (el.innerText || ''); })()",
+            )
+            .await?;
+        v.as_str().map(|s| json!(clip(s, 500).0)).unwrap_or(Value::Null)
+    };
+    if let Some(k) = key {
+        ctx.press_key(Actor::Agent, k).await?;
+    }
+    Ok(json!({
+        "typed": true, "kind": "field", "chars": text.chars().count(), "cleared": clear,
+        "value": value, "key": key, "url": ctx.current_url().await.unwrap_or_default(),
+    }))
 }
 
 async fn read(ctx: &AgentContext, args: &Value) -> Result<Value, BrowserError> {
@@ -1133,9 +1313,10 @@ mod tests {
             .oneshot(tool_request("carol", "tok-carol", "Bash", json!({})))
             .await
             .unwrap();
-        // The name is rejected before the browser is ever asked for a context.
+        // Never dispatched: a 400 for the name, or — on a box with no chrome,
+        // where the context is asked for first — the 503 `browser_unavailable`.
         assert!(
-            resp.status() == StatusCode::BAD_REQUEST || resp.status() == StatusCode::INTERNAL_SERVER_ERROR,
+            resp.status() == StatusCode::BAD_REQUEST || resp.status() == StatusCode::SERVICE_UNAVAILABLE,
             "unknown tool must not be dispatched: {}",
             resp.status()
         );
@@ -2022,6 +2203,118 @@ mod tests {
             drifts.iter().any(|a| a == "browser.off_allowlist"),
             "an off-allowlist landing must write its own audit entry: {drifts:?}"
         );
+
+        state.browser.shutdown().await;
+        server.abort();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// REAL-CHROME `type` on a lent tab: fills an input (replace and append), a
+    /// `<select>`, a contenteditable and an empty clear; the page sees a real
+    /// `input` event; it is refused while the human drives and once the tab is
+    /// on a host outside its allowlist; the audit keeps the length, never the text.
+    #[tokio::test]
+    #[ignore = "spawns a real chrome-headless-shell; run with --ignored on a box that has the pinned binary"]
+    async fn real_chrome_type_fills_fields_in_a_lent_tab_inside_its_gates() {
+        let (state, dir) = test_state().await;
+        if !state.browser.config().executable.exists() {
+            eprintln!("SKIP: no chrome at {}", state.browser.config().executable.display());
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        seed_session(&state, "alice", "tok-alice", true).await;
+        let (url, server) = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { return };
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let body = "<title>form</title><body><input id=a value=old>\
+                            <select id=s><option value=x>Alpha</option><option value=y>Beta</option></select>\
+                            <div id=c contenteditable>old</div><span id=log></span>\
+                            <script>document.getElementById('a').addEventListener('input',\
+                            ()=>document.getElementById('log').textContent='input-event')</script></body>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (format!("http://127.0.0.1:{port}/"), handle)
+        };
+        crate::db::browser_tabs::create(&state.pool, "tb_typetest01", &url, None, &["127.0.0.1".to_string()])
+            .await
+            .unwrap();
+        crate::db::browser_tabs::grant(&state.pool, "tb_typetest01", "alice", true)
+            .await
+            .unwrap();
+        let tab = "tb_typetest01";
+        let (st, v) = call(&state, "alice", "tok-alice", "navigate", json!({ "tab": tab, "url": url })).await;
+        assert_eq!(st, StatusCode::OK, "navigate: {v}");
+
+        let (st, v) = call(&state, "alice", "tok-alice", "type",
+            json!({ "tab": tab, "selector": "#a", "text": "3253ND 66" })).await;
+        assert_eq!(st, StatusCode::OK, "type: {v}");
+        assert_eq!(v["result"]["value"], json!("3253ND 66"), "replaced the old value: {v}");
+        let (_, v) = call(&state, "alice", "tok-alice", "read", json!({ "tab": tab, "selector": "#log" })).await;
+        assert_eq!(v["result"]["text"], json!("input-event"), "the page saw a real input event");
+
+        let (_, v) = call(&state, "alice", "tok-alice", "type",
+            json!({ "tab": tab, "selector": "#a", "text": " B", "clear": false })).await;
+        assert_eq!(v["result"]["value"], json!("3253ND 66 B"), "clear:false appends: {v}");
+
+        let (st, v) = call(&state, "alice", "tok-alice", "type",
+            json!({ "tab": tab, "selector": "#s", "text": "Beta" })).await;
+        assert_eq!(st, StatusCode::OK, "select: {v}");
+        assert_eq!(v["result"]["value"], json!("y"));
+        let (st, v) = call(&state, "alice", "tok-alice", "type",
+            json!({ "tab": tab, "selector": "#s", "text": "Gamma" })).await;
+        assert_ne!(st, StatusCode::OK, "an unknown option is an error: {v}");
+
+        let (_, v) = call(&state, "alice", "tok-alice", "type",
+            json!({ "tab": tab, "selector": "#c", "text": "nieuw" })).await;
+        assert_eq!(v["result"]["value"], json!("nieuw"), "contenteditable: {v}");
+
+        let (_, v) = call(&state, "alice", "tok-alice", "type",
+            json!({ "tab": tab, "selector": "#a", "text": "" })).await;
+        assert_eq!(v["result"]["value"], json!(""), "empty text clears: {v}");
+
+        let live = state.browser.tab(tab).await.expect("live tab");
+        live.page().lock().request_human_takeover();
+        let (st, v) = call(&state, "alice", "tok-alice", "type",
+            json!({ "tab": tab, "selector": "#a", "text": "while-human" })).await;
+        assert_eq!(st, StatusCode::CONFLICT, "refused while the human drives: {v}");
+        live.page().lock().release_to_agent(HandOff::Explicit);
+        let (_, v) = call(&state, "alice", "tok-alice", "read", json!({ "tab": tab, "selector": "#a", "html": true })).await;
+        assert!(!v["result"]["text"].as_str().unwrap_or_default().contains("while-human"));
+
+        // The human takes the tab to a host outside its allowlist: no typing there.
+        live.page()
+            .navigate(Actor::Human, &url.replace("127.0.0.1", "localhost"))
+            .await
+            .unwrap();
+        let (st, v) = call(&state, "alice", "tok-alice", "type",
+            json!({ "tab": tab, "selector": "#a", "text": "elsewhere" })).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "off-allowlist page refuses typing: {v}");
+        let value = live.page().evaluate("document.getElementById('a').value").await.unwrap();
+        assert_eq!(value, json!("old"), "nothing was typed on the off-allowlist page");
+
+        let details: Vec<String> = sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE action = 'browser.type' ORDER BY id",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert!(!details.is_empty(), "type calls are audited");
+        assert!(details.iter().any(|d| d.contains("\"chars\":9")), "length recorded: {details:?}");
+        assert!(details.iter().all(|d| !d.contains("3253ND")), "the text never reaches the audit");
 
         state.browser.shutdown().await;
         server.abort();

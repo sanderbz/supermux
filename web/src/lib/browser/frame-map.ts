@@ -15,16 +15,23 @@
  *   2. **image space** — pixels of the JPEG, `0..naturalWidth`. The frame is
  *      capped server-side (the 512px mobile profile), so this is almost never
  *      the page's size.
- *   3. **page space** — CSS px of the page's own viewport, which is what
- *      `Input.dispatch*` takes. `metadata.deviceWidth/deviceHeight` is the box
- *      the JPEG covers in THIS space; `metadata.offsetTop` is a strip captured
+ *   3. **page space** — the frame box: CSS px of the page's own viewport at
+ *      zoom 1, which is what the server takes (it divides by the page zoom
+ *      before `Input.dispatch*`, see below). `metadata.deviceWidth/deviceHeight`
+ *      is the box the JPEG covers in THIS space; `metadata.offsetTop` is a strip captured
  *      above the page origin (mobile emulation's top controls) that has to come
  *      back off, or every tap lands `offsetTop` px too low.
  *
- * `pageScaleFactor` is deliberately NOT applied to the point: CDP's mouse and
- * touch coordinates are in unscaled viewport CSS px, and dividing by it would
- * break every pinch-zoomed page. It is carried through for callers that need it
- * (scroll math) and asserted in the tests so the omission stays deliberate.
+ * `pageScaleFactor` is deliberately NOT applied to the point — but not because
+ * CDP ignores it. `Input.dispatch*` takes the page's own CSS px, so a point on
+ * a page drawn at scale 0.41 (a desktop page in a phone box) or 2 (pinch-zoom,
+ * `initial-scale=2`) has to be divided by it, and chrome then adds the
+ * visual-viewport offset itself (measured, Chrome for Testing 159). The SERVER
+ * does that division (`Viewport::to_page` in `takeover.rs`, announced as the
+ * `browser_input_glass_px` capability), so this side sends frame-box px and a
+ * second division here would land every zoomed tap at 1/scale² of the point.
+ * It is carried through for callers that need it (scroll math) and asserted in
+ * the tests so the omission stays deliberate.
  *
  * DECODE IS JPEG→CANVAS, NEVER A VIDEO CODEC — that is what makes the panel
  * work on iOS Safari, where MSE/WebCodecs are absent or crippled.

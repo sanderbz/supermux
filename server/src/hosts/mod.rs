@@ -248,11 +248,9 @@ async fn create_handler(
         if existing.deleted_at.is_none() {
             return Err(AppError::Conflict(format!("host '{name}' already exists")));
         }
-        // A tombstone with the same name is genuinely a conflict too — the row
-        // still occupies the UNIQUE slot.
-        return Err(AppError::Conflict(format!(
-            "host name '{name}' is taken by a soft-deleted row; choose a different name"
-        )));
+        // A removed host's name is free again. Tombstones written before
+        // `soft_delete` renamed them still sit on it: rename that one now.
+        hosts::release_tombstoned_name(&state.pool, name).await?;
     }
 
     let created = match hosts::create(&state.pool, name, ssh_target, ssh_key_path).await {
@@ -314,6 +312,9 @@ async fn delete_handler(
     }
 
     hosts::soft_delete(&state.pool, id).await?;
+    // Runtime handles built over this host's transport must not outlive it.
+    state.runtime_invalidate_all();
+    state.host_down_until.remove(&id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -342,6 +343,8 @@ async fn check_handler(
         .await?
         .filter(|h| h.deleted_at.is_none())
         .ok_or_else(|| AppError::NotFound(format!("host id={id}")))?;
+    // A manual Check is a retry: lift the fail-fast window for this host.
+    state.host_down_until.remove(&id);
 
     let report = run_reachability_check(&state, id).await?;
     Ok(ok(report))

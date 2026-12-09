@@ -1,0 +1,24 @@
+operator@supermux-host-00 work2 % source ~/.zprofile 2>/dev/null; source ~/.bash
+_profile 2>/dev/null; source ~/.profile 2>/dev/null; export EDITOR='/private/tmp
+/claude-501/ccv/d/bin/supermux-edit' VISUAL='/private/tmp/claude-501/ccv/d/bin/s
+upermux-edit'; export PATH='/private/tmp/claude-501/ccv/d/bin':"$PATH":"$HOME/.l
+ocal/bin"; claude --name cc-noauto
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work2
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work2
+
+
+❯ /clear                                                                        
+
+❯ scenario:bashaccess:17                                                        
+
+⏺ Bash(touch /private/tmp/claude-501/ccv/work/bash17.txt)
+  ⎿  Interrupted · What should Claude do instead?
+
+──────────────────────────────────────────────────────────────────── cc-noauto ─
+❯  
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts

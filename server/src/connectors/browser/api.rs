@@ -52,6 +52,7 @@ use serde_json::{json, Value};
 use super::keepalive;
 use super::lock::Actor;
 use super::tab::{Tab, TabMeta};
+use super::takeover::ViewportRequest;
 use super::tools::browser_err;
 use crate::db::browser_tabs as db_tabs;
 use crate::db::connectors as db_connectors;
@@ -266,6 +267,49 @@ pub struct CreateBody {
     /// Also accepted as the query string `?open=true` — see [`CreateQuery`].
     #[serde(default)]
     pub open: bool,
+    /// **The viewer's box, for the FIRST load** — only meaningful with `open`.
+    /// See [`OpenViewport`].
+    #[serde(default)]
+    pub viewport: Option<OpenViewport>,
+}
+
+/// **The box the page should first load at** — the same four fields the
+/// takeover socket's `viewport` frame carries, bounded by the same
+/// [`ViewportRequest::sanitized`].
+///
+/// Without it a tab opened from a phone loads at the default 1366×900 with the
+/// desktop User-Agent before any viewer exists, and when the phone attaches
+/// the desktop HTML stays: chrome then draws a 980px page zoomed out to 0.41.
+/// With it the device metrics and the matching User-Agent are applied BEFORE
+/// the first navigation, so the first document the site serves is its phone
+/// page. A box that sanitizes to nothing (a zero side) is ignored, exactly as
+/// the socket ignores one.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct OpenViewport {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "one_dpr")]
+    pub dpr: f64,
+    #[serde(default)]
+    pub mobile: bool,
+}
+
+fn one_dpr() -> f64 {
+    1.0
+}
+
+impl OpenViewport {
+    fn sanitized(self) -> Option<ViewportRequest> {
+        ViewportRequest::sanitized(self.width, self.height, self.dpr, self.mobile)
+    }
+}
+
+/// `POST /api/browser/tabs/{id}/open`'s optional body. No body (what the web
+/// client sends) is the historical behaviour.
+#[derive(Debug, Default, Deserialize)]
+pub struct OpenBody {
+    #[serde(default)]
+    pub viewport: Option<OpenViewport>,
 }
 
 /// The same flag in the query string. The web client spells it `?open=true`
@@ -289,6 +333,12 @@ pub struct CreateQuery {
 /// the human *is* using one, so this wakes the tab and loads `url`: the compose
 /// row's Enter becomes one request instead of three.
 ///
+/// With `{"open": true, "viewport": {"width":402,"height":700,"dpr":3,"mobile":true}}`
+/// the page is laid out at that box — and gets the matching User-Agent — before
+/// it loads anything, so a phone's first load is the site's phone page
+/// ([`OpenViewport`]). Without `viewport` nothing changes. Offered as the
+/// `browser_open_viewport` capability.
+///
 /// **A failed open does not fail the create.** The row is already minted and
 /// returning `500` would tell the client the tab does not exist when it does, so
 /// the response carries the row plus an honest `open_error` string and
@@ -308,7 +358,8 @@ async fn create_handler(
         return Ok(Json(tab_json(&state, &row, &live).await));
     }
     let mut open_error: Option<String> = None;
-    if let Err(e) = wake_and_go(&state, &row, Some(&url), "browser.human_open_new").await {
+    let viewport = body.viewport.and_then(OpenViewport::sanitized);
+    if let Err(e) = wake_and_go(&state, &row, Some(&url), viewport, "browser.human_open_new").await {
         open_error = Some(e.to_string());
     }
     // Re-read: `wake_and_go` wrote the LANDED url/title through, and a caller
@@ -510,6 +561,23 @@ pub(super) async fn wake_tab(
     Ok(tab)
 }
 
+/// [`wake_tab`], but a tab that has to be created is created on `about:blank`
+/// rather than at its address, so a caller can lay it out (and pick its
+/// User-Agent) before its first real load. The caller navigates, and that
+/// navigation writes the real url through ([`wake_and_go`]); a failed one
+/// leaves the row's url as it was, because `about:blank` is never persisted.
+/// An already-live tab is returned as it is.
+async fn wake_tab_on_blank(
+    state: &AppState,
+    row: &db_tabs::TabRow,
+) -> Result<Arc<Tab>, AppError> {
+    let blank = db_tabs::TabRow {
+        url: String::new(),
+        ..row.clone()
+    };
+    wake_tab(state, &blank).await
+}
+
 /// Wake by id (the row is loaded here). The takeover socket's rehydrate path.
 pub(super) async fn wake_tab_by_id(state: &AppState, id: &str) -> Result<Arc<Tab>, AppError> {
     let row = load(state, id).await?;
@@ -528,14 +596,38 @@ pub(super) async fn wake_tab_by_id(state: &AppState, id: &str) -> Result<Arc<Tab
 /// The write-through is what kills the stale-URL bug: until now `browser_tabs`
 /// learned where a tab was **only at dehydration**, so the workspace list showed
 /// the address a tab had at its last clean close.
+///
+/// **`viewport`: lay the page out at the viewer's box FIRST** ([`OpenViewport`]).
+/// A tab that is not live yet is then created on `about:blank` instead of at its
+/// address (a created target starts loading its url at once, before any
+/// override can land), the box and its User-Agent are applied, and only then
+/// does it go to `url` — or, for a plain wake, back to its stored address. A
+/// tab that IS live gets the box (the layout follows at once; the User-Agent
+/// only with its next navigation — reloading under somebody's half-filled form
+/// is not this door's call). `None` is the old path, byte for byte.
 async fn wake_and_go(
     state: &AppState,
     row: &db_tabs::TabRow,
     url: Option<&str>,
+    viewport: Option<ViewportRequest>,
     action: &str,
 ) -> Result<Arc<Tab>, AppError> {
-    let tab = wake_tab(state, row).await?;
-    if let Some(url) = url {
+    let blank_first = viewport.is_some() && state.browser.tab(&row.id).await.is_none();
+    let tab = if blank_first {
+        wake_tab_on_blank(state, row).await?
+    } else {
+        wake_tab(state, row).await?
+    };
+    if let Some(v) = viewport {
+        tab.page()
+            .set_viewport_scaled(Actor::Human, v.width, v.height, v.dpr, v.mobile)
+            .await
+            .map_err(browser_err)?;
+    }
+    // A tab woken on `about:blank` still has to reach the address it was
+    // created for — the wake that was going to load it was skipped.
+    let stored = (blank_first && super::tools::host_of(&row.url).is_some()).then_some(row.url.as_str());
+    if let Some(url) = url.or(stored) {
         tab.page()
             .navigate(Actor::Human, url)
             .await
@@ -586,7 +678,7 @@ async fn navigate_handler(
             "a tab can only be navigated to an http(s) URL".into(),
         ));
     }
-    wake_and_go(&state, &row, Some(&url), "browser.human_navigate").await?;
+    wake_and_go(&state, &row, Some(&url), None, "browser.human_navigate").await?;
     let row = load(&state, &id).await?;
     let live = state.browser.live_tabs().await;
     Ok(Json(tab_json(&state, &row, &live).await))
@@ -595,16 +687,28 @@ async fn navigate_handler(
 /// `POST /api/browser/tabs/{id}/open` — **wake, and leave the page where it
 /// was.** The "Asleep" card's one honest button.
 ///
-/// No body. Returns the full tab json with `live: true`. A dehydrated tab
+/// No body — or `{"viewport": {…}}` ([`OpenViewport`]): a tab that is asleep is
+/// then laid out at that box before it reloads its stored URL. Returns the full
+/// tab json with `live: true`. A dehydrated tab
 /// reopens at its stored URL in the persistent profile, so this is the same
 /// page, the same cookies and the same sign-in — that is what dehydration is
 /// for. Idempotent: on an already-live tab it is a URL/title refresh.
 async fn open_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>, AppError> {
     let row = load(&state, &id).await?;
-    wake_and_go(&state, &row, None, "browser.human_open").await?;
+    // Optional: no body is the historical call. A body is `{"viewport": …}`.
+    let body: OpenBody = if body.iter().all(u8::is_ascii_whitespace) {
+        OpenBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            AppError::BadRequest(format!("the body is not the JSON this endpoint expects: {e}"))
+        })?
+    };
+    let viewport = body.viewport.and_then(OpenViewport::sanitized);
+    wake_and_go(&state, &row, None, viewport, "browser.human_open").await?;
     let row = load(&state, &id).await?;
     let live = state.browser.live_tabs().await;
     Ok(Json(tab_json(&state, &row, &live).await))
@@ -783,6 +887,16 @@ async fn grant_handler(
     if grantee.is_empty() {
         return Err(AppError::BadRequest("a grant needs a grantee".into()));
     }
+    // **A grant names a bot that exists.** Checked before anything is written:
+    // the old door accepted any string, stored the tab grant AND minted a
+    // `shared-browser` connector grant for it — so a typo, or a bot created
+    // later under that name, inherited the browser. `*` and `@company:<id>` are
+    // the broadcast keyspace, not bot ids.
+    if !is_sentinel(grantee)
+        && crate::db::sessions::get(&state.pool, grantee).await?.is_none()
+    {
+        return Err(AppError::NotFound(format!("bot '{grantee}' does not exist")));
+    }
     let target_company = db_connectors::company_of_grant_target(&state.pool, grantee).await;
     if row.company_id != target_company {
         return Err(AppError::BadRequest(format!(
@@ -861,6 +975,29 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[test]
+    fn an_open_viewport_is_bounded_like_the_socket_one() {
+        let body: CreateBody = serde_json::from_value(json!({
+            "url": "https://example.com/", "open": true,
+            "viewport": { "width": 402, "height": 700, "dpr": 3, "mobile": true },
+        }))
+        .unwrap();
+        let v = body.viewport.and_then(OpenViewport::sanitized).expect("a box");
+        assert_eq!((v.width, v.height, v.mobile), (402, 700, true));
+        assert_eq!(v.dpr, super::super::context::MAX_DEVICE_SCALE, "dpr is capped like the socket's");
+        // `dpr` and `mobile` are optional.
+        let bare: OpenViewport = serde_json::from_value(json!({ "width": 1200, "height": 800 })).unwrap();
+        let v = bare.sanitized().unwrap();
+        assert_eq!((v.dpr, v.mobile), (1.0, false));
+        // A zero side is "not laid out yet" — ignored, the open goes ahead as before.
+        let zero: OpenViewport = serde_json::from_value(json!({ "width": 0, "height": 700 })).unwrap();
+        assert!(zero.sanitized().is_none());
+        // Absent is the historical body.
+        let old: CreateBody = serde_json::from_value(json!({ "url": "https://example.com/" })).unwrap();
+        assert!(old.viewport.is_none());
+        assert!(serde_json::from_slice::<OpenBody>(b"{}").unwrap().viewport.is_none());
+    }
 
     async fn test_state() -> (AppState, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("supermux-browser-api-{}", uuid::Uuid::new_v4()));
@@ -1144,11 +1281,7 @@ mod tests {
 
         // Another company's sentinel, and the ALL-AGENTS sentinel, are refused:
         // `*` resolves to HQ/global, which is not this tab's company.
-        for hostile in [
-            format!("@company:{}", other.id),
-            "*".to_string(),
-            "stranger".to_string(),
-        ] {
+        for hostile in [format!("@company:{}", other.id), "*".to_string()] {
             let (st, v) = send(
                 &state,
                 "POST",
@@ -1174,6 +1307,108 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(v["revoked"], json!(false), "{v}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// **A grant names a bot that exists** (supermux-ios finding, 2026-11-25).
+    /// The door used to store a tab grant for ANY string and mint a
+    /// `shared-browser` connector grant for it too, so a typo — or a bot created
+    /// later under that name — held the browser. Now: 404 before a single write,
+    /// enabling or not, while the broadcast sentinels keep working.
+    #[tokio::test]
+    async fn a_grant_to_a_bot_that_does_not_exist_is_refused_and_writes_nothing() {
+        let (state, dir) = test_state().await;
+        let (_, tab) = send(&state, "POST", "/api/browser/tabs", json!({ "url": "https://a.test/" })).await;
+        let id = tab["id"].as_str().unwrap().to_string();
+
+        for body in [json!({ "grantee": "ghost" }), json!({ "grantee": " ghost ", "enabled": false })] {
+            let (st, v) = send(&state, "POST", &format!("/api/browser/tabs/{id}/grant"), body).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+            assert!(v["error"].as_str().unwrap_or_default().contains("bot 'ghost' does not exist"), "{v}");
+        }
+        assert!(db_tabs::grants_for_tab(&state.pool, &id).await.unwrap().is_empty(), "no tab grant may be written");
+        assert!(
+            db_connectors::grants_for_session(&state.pool, "ghost").await.unwrap().is_empty(),
+            "no connector grant may be left behind"
+        );
+
+        // The broadcast keyspace is not a bot id: an HQ tab may still go to `*`.
+        let (st, v) = send(&state, "POST", &format!("/api/browser/tabs/{id}/grant"), json!({ "grantee": "*" })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The boot sweep removes what the old door already let in: tab grants to a
+    /// bot id with no session, and the `shared-browser` grant that lend implied —
+    /// leaving real bots and the `*` / `@company:<id>` sentinels alone, and
+    /// writing nothing the second time.
+    #[tokio::test]
+    async fn the_boot_sweep_removes_grants_to_bots_that_do_not_exist() {
+        let (state, dir) = test_state().await;
+        super::super::mcp::seed(&state).await;
+        crate::db::sessions::insert_minimal(&state.pool, "real-bot", "/tmp", "claude").await.unwrap();
+        let (_, tab) = send(&state, "POST", "/api/browser/tabs", json!({ "url": "https://a.test/" })).await;
+        let id = tab["id"].as_str().unwrap().to_string();
+        for grantee in ["ghost", "real-bot", "*", "@company:7"] {
+            db_tabs::grant(&state.pool, &id, grantee, true).await.unwrap();
+        }
+        for who in ["ghost", "real-bot"] {
+            db_connectors::ensure_enabled(&state.pool, who, super::super::mcp::BROWSER_ID).await.unwrap();
+        }
+
+        super::super::mcp::sweep_orphan_grants(&state).await;
+
+        let mut left: Vec<String> = db_tabs::grants_for_tab(&state.pool, &id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|g| g.grantee)
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["*", "@company:7", "real-bot"]);
+        assert!(db_connectors::grants_for_session(&state.pool, "ghost").await.unwrap().is_empty());
+        assert_eq!(db_connectors::grants_for_session(&state.pool, "real-bot").await.unwrap().len(), 1);
+        assert_eq!(
+            db_tabs::delete_orphan_grants(&state.pool, super::super::mcp::BROWSER_ID).await.unwrap(),
+            (0, 0),
+            "a clean database writes nothing"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// **No browser is a 503 `browser_unavailable`, never a 500** (supermux-ios
+    /// finding, 2026-11-25). With no chrome on the host every page verb used to
+    /// answer an opaque `internal server error`; a client could not tell "this
+    /// server has no browser" from "supermux broke".
+    #[tokio::test]
+    async fn the_page_verbs_without_a_browser_are_503_browser_unavailable() {
+        let (mut state, dir) = test_state().await;
+        state.browser = crate::connectors::browser::BrowserService::new(crate::connectors::browser::BrowserConfig {
+            executable: std::path::PathBuf::from("/nonexistent/chrome"),
+            profile: crate::connectors::browser::launch::ProfileMode::Durable(dir.join("profile")),
+            ..crate::connectors::browser::BrowserConfig::default()
+        });
+        let (_, tab) = send(&state, "POST", "/api/browser/tabs", json!({ "url": "https://a.test/" })).await;
+        let id = tab["id"].as_str().unwrap().to_string();
+        for (verb, body) in [
+            ("open", json!({})),
+            ("navigate", json!({ "url": "https://example.com/" })),
+            ("back", json!({})),
+            ("forward", json!({})),
+            ("reload", json!({})),
+            ("stop", json!({})),
+        ] {
+            let (st, v) = send(&state, "POST", &format!("/api/browser/tabs/{id}/{verb}"), body).await;
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{verb}: {v}");
+            assert_eq!(v["code"], json!("browser_unavailable"), "{verb}: {v}");
+            let detail = v["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("not available") && detail.contains("/nonexistent/chrome"), "{verb}: {v}");
+        }
+        // Create-and-open keeps its own contract: the row exists, so 200 + open_error.
+        let (st, v) = send(&state, "POST", "/api/browser/tabs?open=true", json!({ "url": "https://a.test/" })).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert!(v["open_error"].as_str().is_some(), "{v}");
+        assert!(!state.browser.is_running().await);
         std::fs::remove_dir_all(&dir).ok();
     }
 

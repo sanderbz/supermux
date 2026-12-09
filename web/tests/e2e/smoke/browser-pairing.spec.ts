@@ -40,104 +40,45 @@ test.afterAll(() => {
 })
 
 for (const phone of [false, true]) {
-  test.describe(
-    phone ? 'phone browser pairing' : 'desktop browser pairing',
-    () => {
-      test.use({
-        viewport: phone
-          ? { width: 390, height: 844 }
-          : { width: 1280, height: 900 },
-        hasTouch: phone,
-        isMobile: phone,
-      })
-      test('same installation across companies; code pairs current website to selected agent; errors stay actionable', async ({
-        page,
-      }) => {
-        const claims: Array<{ url: string; body: unknown }> = []
-        await page.route('**/api/sessions/*/browser-*', async (route) => {
-          if (route.request().method() === 'POST') {
-            claims.push({
-              url: route.request().url(),
-              body: route.request().postDataJSON(),
-            })
-            await route.fulfill({
-              status: 409,
-              contentType: 'application/json',
-              body: JSON.stringify({
-                ok: false,
-                error:
-                  'conflict: agent workspace is outside its company isolation root',
-              }),
-            })
-          } else
-            await route.fulfill({
-              contentType: 'application/json',
-              body: JSON.stringify({ ok: true, data: [{ id: 'connected-browser', origin: 'https://site.example', session: 'second-agent', control_connected: true }] }),
-            })
-        })
-        await page.goto(url + '/dev/chat-live?mock&grok=1&pairing')
-        const card = page.getByTestId('browser-feedback-card')
-        await expect(card).toBeVisible()
-        await expect(card).toContainText(
-          'Install once. Reuse the same extension across agents and companies you can access.',
-        )
-        await expect(card).toContainText('Pair a website with Research')
-        await expect(card).toContainText(
-          'Open Supermux on the website you want to connect.',
-        )
-        const download = page.getByTestId('browser-extension-download')
-        const originalDownload = await download.getAttribute('href')
-        expect(originalDownload).toBe(
-          '/downloads/supermux-browser-extension.zip',
-        )
-        await page
-          .getByRole('button', { name: 'Switch fixture company' })
-          .click()
-        await expect(card).toContainText('Pair a website with Design')
-        await expect(card.getByTestId('browser-control-active')).toHaveText('Control on')
-        await expect(download).toHaveAttribute('href', originalDownload!)
-        await page.getByTestId('browser-pair-code').fill('4555')
-        await card.getByRole('button', { name: 'Pair', exact: true }).click()
-        await expect(card.getByRole('alert')).toContainText(
-          'Ask an administrator to check its workspace access.',
-        )
-        await expect(card.getByRole('alert')).toContainText(
-          'You don’t need a separate extension.',
-        )
-        await expect(card.getByRole('alert')).not.toContainText(
-          'isolation root',
-        )
-        await expect(page.getByTestId('browser-pair-code')).toHaveValue('4555')
-        expect(claims).toHaveLength(1)
-        expect(claims[0].url).toContain(
-          '/api/sessions/second-agent/browser-pairings',
-        )
-        expect(claims[0].body).toEqual({ code: '4555' })
-        await expect(download).toHaveAttribute('href', originalDownload!)
-        expect(
-          await page.evaluate(
-            () => document.documentElement.scrollWidth <= window.innerWidth,
-          ),
-        ).toBe(true)
-        await page.evaluate(async () => {
-          await document.fonts.ready
-          await Promise.all(
-            document
-              .getAnimations()
-              .filter((a) =>
-                Number.isFinite(Number(a.effect?.getComputedTiming().endTime)),
-              )
-              .map((a) => a.finished.catch(() => {})),
-          )
-          await new Promise((resolve) =>
-            requestAnimationFrame(() => requestAnimationFrame(resolve)),
-          )
-        })
-        await page.screenshot({
-          path: test.info().outputPath('browser-pairing.png'),
-          fullPage: true,
+  test.describe(phone ? 'phone browser connect' : 'desktop browser connect', () => {
+    test.use({
+      viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+      hasTouch: phone,
+      isMobile: phone,
+    })
+    test('the Chrome card is address + code, then shows the connected Chrome', async ({ page }) => {
+      let connected = false
+      const codes: unknown[] = []
+      await page.route('**/api/browser/connections**', async (route) => {
+        if (route.request().method() === 'DELETE') {
+          connected = false
+          return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, data: { disconnected: true } }) })
+        }
+        await route.fulfill({
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, data: connected ? [{ id: 'bb_1', session: 'first-agent', created_at: 1, connected: true }] : [] }),
         })
       })
-    },
-  )
+      await page.route('**/api/browser/connect-code', async (route) => {
+        codes.push(route.request().postDataJSON())
+        await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, data: { code: '482913', expires_at: Math.floor(Date.now() / 1000) + 600 } }) })
+      })
+      await page.goto(url + '/dev/chat-live?mock&grok=1&pairing')
+      const card = page.getByTestId('browser-feedback-card')
+      await expect(card.getByTestId('browser-connect-code')).toHaveText('482913')
+      await expect(card.getByTestId('browser-connect-address')).toHaveText(new URL(url).origin)
+      await expect(card.getByTestId('browser-extension-download')).toHaveAttribute('href', '/downloads/supermux-browser-extension.zip')
+      await expect(card.locator('input')).toHaveCount(0)
+      await expect(card).not.toContainText('All websites')
+      expect(codes).toEqual([{ session: 'first-agent' }])
+      // No horizontal scroll on a phone.
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+      expect(overflow).toBeLessThanOrEqual(0)
+      connected = true
+      await expect(card.getByTestId('browser-connection-state')).toHaveText('Chrome connected', { timeout: 8000 })
+      await expect(card.getByTestId('browser-connect-code')).toHaveCount(0)
+      await card.getByRole('button', { name: 'Disconnect this Chrome' }).click()
+      await expect(card.getByTestId('browser-connection-state')).toHaveCount(0)
+    })
+  })
 }

@@ -47,14 +47,30 @@
 //!
 //! # Coordinates
 //!
-//! The client sends **page-viewport CSS pixels**, not canvas pixels. Only the
-//! client knows its canvas' CSS size and the letterboxing of the image inside
-//! it, so it does that division itself (`web/src/lib/browser/frame-map.ts`)
-//! from the `metadata` we relay verbatim — `deviceWidth`/`deviceHeight` is the
-//! CSS-pixel box the JPEG covers and `offsetTop` is the non-page strip above
-//! it. The server does not trust the result: every coordinate is checked finite
-//! and clamped to the live viewport (from the last frame's metadata) before it
-//! reaches CDP.
+//! The client sends **frame-box pixels** ("glass" px), not canvas pixels: a
+//! point in the `deviceWidth × deviceHeight` box the JPEG covers, with the
+//! `offsetTop` strip taken off. Only the client knows its canvas' CSS size and
+//! the letterboxing of the image inside it, so it does that division itself
+//! (`web/src/lib/browser/frame-map.ts`) from the `metadata` we relay verbatim.
+//!
+//! **The server maps glass px to the px `Input.dispatch*` takes** — the page's
+//! CSS px, relative to the visual viewport — by dividing by the page's zoom
+//! (`pageScaleFactor`). Measured against Chrome for Testing 159 (2026-11-29),
+//! a 402×700 mobile box: on a 980px desktop page (scale 0.41) a mouse or touch
+//! event sent at (100,100) arrives as `clientX/Y` (100,100) while the pixel
+//! drawn there is layout (243.8,243.8); at scale 2 it arrives at (100,100)
+//! where (50,50) is drawn; on a pinch-zoomed page whose visual viewport sits at
+//! (150,200) inside the layout viewport, (100/2, 100/2) arrives as (200,250) —
+//! chrome adds the visual-viewport offset itself, so dividing is the WHOLE
+//! mapping. At scale 1 (every desktop viewer) the division is by exactly 1 and
+//! the payload is the one this socket always sent. Clients learn this from the
+//! `browser_input_glass_px` capability; an older iOS build that divides by
+//! `pageScaleFactor` itself must stop once it sees it.
+//!
+//! The server does not trust the client's arithmetic: every coordinate is
+//! checked finite and clamped to the live frame box (from the last frame's —
+//! or still's — metadata) before the division, so the point that reaches CDP
+//! is bounded by `deviceWidth / pageScaleFactor` in the page's own px.
 //!
 //! # Auth
 //!
@@ -268,7 +284,7 @@ pub enum KeyKind {
 pub enum ClientMsg {
     /// First frame, always: `{"type":"auth","token":…}`.
     Auth { token: String },
-    /// Pointer event at page-viewport CSS pixels.
+    /// Pointer event at frame-box (glass) px — see the module docs.
     Mouse {
         kind: MouseKind,
         x: f64,
@@ -615,10 +631,15 @@ pub fn screencast_profile(req: Option<ViewportRequest>) -> ScreencastOptions {
 /// so every click before the first real frame landed somewhere else. On a
 /// **static page**, which emits no screencast frames at all (gotcha #1), that
 /// is every click.
-pub fn seed_metadata(width: u32, height: u32) -> Value {
+///
+/// `page_scale` is the page's real zoom (`Page.getLayoutMetrics`, see
+/// [`AgentContext::still_metadata`]): a still of a zoomed-out desktop page that
+/// claimed `1` sent every tap to the wrong place, because the input mapping
+/// divides by it. Anything unusable reads as `1`, the old claim.
+pub fn seed_metadata(width: u32, height: u32, page_scale: f64) -> Value {
     json!({
         "offsetTop": 0,
-        "pageScaleFactor": 1,
+        "pageScaleFactor": sane_page_scale(page_scale),
         "deviceWidth": width,
         "deviceHeight": height,
         "scrollOffsetX": 0,
@@ -628,28 +649,72 @@ pub fn seed_metadata(width: u32, height: u32) -> Value {
 
 // ── input → CDP ─────────────────────────────────────────────────────────────
 
-/// The live viewport, learned from the newest frame's metadata. Coordinates
-/// from the client are clamped to it, so a malformed or hostile client can
-/// dispatch inside the page but never at absurd offsets.
+/// Smallest and largest page zoom the input mapping believes. Chrome's own
+/// limits are far inside these (a 4096px page in a 200px box is 0.05; the
+/// default maximum-scale is 5); the bounds only keep a garbage value from
+/// turning into an absurd — or infinite — coordinate.
+const MIN_PAGE_SCALE: f64 = 0.01;
+const MAX_PAGE_SCALE: f64 = 100.0;
+
+/// A `pageScaleFactor` the input mapping can divide by: finite, positive and
+/// bounded, else `1`. Within float noise of 1 IS 1, so a desktop page at scale
+/// 1 keeps the exact coordinates it always got.
+pub fn sane_page_scale(scale: f64) -> f64 {
+    if !(scale.is_finite() && scale > 0.0) || (scale - 1.0).abs() < 1e-4 {
+        return 1.0;
+    }
+    scale.clamp(MIN_PAGE_SCALE, MAX_PAGE_SCALE)
+}
+
+/// The live viewport, learned from the newest frame's metadata: the frame box
+/// a client maps taps into, and the page zoom that box is drawn at. A client
+/// point is clamped to the box and divided by the zoom ([`Viewport::to_page`]),
+/// so a malformed or hostile client can dispatch inside the page but never at
+/// absurd offsets.
 #[derive(Debug, Clone, Copy)]
 pub struct Viewport {
+    /// The frame box (`deviceWidth`), glass px.
     pub width: f64,
+    /// The frame box (`deviceHeight`), glass px.
     pub height: f64,
+    /// The page's zoom (`pageScaleFactor`), already [`sane_page_scale`]d.
+    pub scale: f64,
 }
 
 impl Viewport {
-    /// Read `deviceWidth`/`deviceHeight` off a `Page.screencastFrame`
-    /// `metadata` object; `None` when the metadata does not carry a usable box.
+    /// A frame box at zoom 1 — the box we just laid the page out at, before
+    /// anything has told us its zoom.
+    pub fn unzoomed(width: f64, height: f64) -> Self {
+        Self { width, height, scale: 1.0 }
+    }
+
+    /// Read `deviceWidth`/`deviceHeight`/`pageScaleFactor` off a
+    /// `Page.screencastFrame` (or still) `metadata` object; `None` when the
+    /// metadata does not carry a usable box. A missing or unusable zoom is 1.
     pub fn from_metadata(metadata: &Value) -> Option<Self> {
         let width = metadata.get("deviceWidth").and_then(Value::as_f64)?;
         let height = metadata.get("deviceHeight").and_then(Value::as_f64)?;
-        (width > 0.0 && height > 0.0).then_some(Self { width, height })
+        let scale = sane_page_scale(
+            metadata
+                .get("pageScaleFactor")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0),
+        );
+        (width > 0.0 && height > 0.0).then_some(Self { width, height, scale })
     }
 
-    /// Clamp a client-supplied point into this viewport. Non-finite input
+    /// **A client's glass point → the point `Input.dispatch*` takes.**
+    ///
+    /// Clamped to the frame box first, then divided by the page zoom — so the
+    /// clamp, in the page's own px, is `deviceWidth / pageScaleFactor`: on a
+    /// 980px desktop page drawn into a 402px phone at 0.41 every one of its 980
+    /// px is reachable, which a clamp at 402 page px made impossible. Chrome
+    /// adds the visual-viewport offset of a pinch-zoomed page itself (see the
+    /// module docs), so the division is the whole mapping. Non-finite input
     /// (`NaN`, `Infinity` — both legal JSON floats through serde) collapses to
-    /// `0.0` rather than reaching CDP.
-    pub fn clamp(&self, x: f64, y: f64) -> (f64, f64) {
+    /// `0.0` rather than reaching CDP. At scale 1 this is exactly the clamp
+    /// alone.
+    pub fn to_page(&self, x: f64, y: f64) -> (f64, f64) {
         let fix = |v: f64, max: f64| {
             if v.is_finite() {
                 v.clamp(0.0, max)
@@ -657,16 +722,14 @@ impl Viewport {
                 0.0
             }
         };
-        (fix(x, self.width), fix(y, self.height))
+        let scale = sane_page_scale(self.scale);
+        (fix(x, self.width) / scale, fix(y, self.height) / scale)
     }
 }
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self {
-            width: COORD_CEILING,
-            height: COORD_CEILING,
-        }
+        Self::unzoomed(COORD_CEILING, COORD_CEILING)
     }
 }
 
@@ -689,7 +752,7 @@ pub fn to_cdp(msg: &ClientMsg, viewport: Viewport) -> Option<CdpCall> {
             click_count,
             modifiers,
         } => {
-            let (x, y) = viewport.clamp(*x, *y);
+            let (x, y) = viewport.to_page(*x, *y);
             let kind_str = match kind {
                 MouseKind::Move => "mouseMoved",
                 MouseKind::Down => "mousePressed",
@@ -722,7 +785,7 @@ pub fn to_cdp(msg: &ClientMsg, viewport: Viewport) -> Option<CdpCall> {
             dy,
             modifiers,
         } => {
-            let (x, y) = viewport.clamp(*x, *y);
+            let (x, y) = viewport.to_page(*x, *y);
             let delta = |v: f64| if v.is_finite() { v.clamp(-10_000.0, 10_000.0) } else { 0.0 };
             Some((
                 "Input.dispatchMouseEvent",
@@ -778,7 +841,7 @@ pub fn to_cdp(msg: &ClientMsg, viewport: Viewport) -> Option<CdpCall> {
             ))
         }
         ClientMsg::Touch { kind, x, y } => {
-            let (x, y) = viewport.clamp(*x, *y);
+            let (x, y) = viewport.to_page(*x, *y);
             let kind_str = match kind {
                 TouchKind::Start => "touchStart",
                 TouchKind::Move => "touchMove",
@@ -1663,6 +1726,16 @@ fn spawn_nav(ctx: &Arc<AgentContext>, subject: &str, cmd: NavCmd) {
     });
 }
 
+/// The page's address for a `target` frame. Read from the page itself, and —
+/// when it cannot answer, which is what a page blocked on an `alert()` does —
+/// from the nav watcher's last known url rather than an empty string.
+async fn page_url(ctx: &AgentContext) -> String {
+    match ctx.current_url().await {
+        Ok(url) => url,
+        Err(_) => ctx.nav_now().await.map(|n| n.url).unwrap_or_default(),
+    }
+}
+
 /// Truncate to `max` BYTES on a char boundary (never mid-UTF-8).
 fn clip(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -1866,12 +1939,14 @@ async fn drive(
     // Seed: the target line, a still frame, and the current mode. The still is
     // load-bearing — a static page produces NO screencast frames (gotcha #1),
     // so without it a client attaching to an idle page sees a blank canvas.
-    let url = ctx.current_url().await.unwrap_or_default();
+    let url = page_url(ctx).await;
     // The REAL render size, not the `0, 0` this used to claim: it is the box we
     // last pushed with `setDeviceMetricsOverride`, so the client can scale its
     // canvas correctly on the very first frame.
     let (seed_w, seed_h) = ctx.viewport_css();
-    let seed_meta = seed_metadata(seed_w, seed_h);
+    // …with the page's REAL zoom, not 1: a desktop page in a phone box is
+    // drawn at ~0.41, and the input mapping divides by it.
+    let seed_meta = ctx.still_metadata().await;
     // …and the same box seeds the server-side clamp, so input mapping is right
     // BEFORE frame #1 rather than after the page next repaints.
     let mut viewport = Viewport::from_metadata(&seed_meta).unwrap_or_default();
@@ -2017,12 +2092,17 @@ async fn drive(
                                 continue;
                             }
                             ClientMsg::Resync => {
+                                // The live box and zoom, not `{}` — a resync
+                                // that cannot be mapped is a resync that breaks
+                                // clicking on a static page. Read before the
+                                // capture, which re-emulates the view.
+                                let meta = ctx.still_metadata().await;
                                 if let Ok(still) = ctx.screenshot().await {
-                                    // The live box, not `{}` — a resync that
-                                    // cannot be mapped is a resync that breaks
-                                    // clicking on a static page.
-                                    let (w, h) = ctx.viewport_css();
-                                    let meta = seed_metadata(w, h);
+                                    // The client maps through this still from
+                                    // now on, so the input mapping does too.
+                                    if let Some(vp) = Viewport::from_metadata(&meta) {
+                                        viewport = vp;
+                                    }
                                     if socket.send(ServerMsg::Frame { data: &still, metadata: &meta }.to_frame()).await.is_err() {
                                         return Outcome::SendFailed;
                                     }
@@ -2051,8 +2131,12 @@ async fn drive(
                                 }
                                 // 2. The clamp follows immediately — we KNOW the
                                 //    box we just set, so there is no window in
-                                //    which input maps to the old one.
-                                viewport = Viewport { width: f64::from(req.width), height: f64::from(req.height) };
+                                //    which input maps to the old one. The zoom
+                                //    is the page's answer to that box (a 980px
+                                //    desktop page in 402px is ~0.41), read now.
+                                let meta = ctx.still_metadata().await;
+                                viewport = Viewport::from_metadata(&meta)
+                                    .unwrap_or_else(|| Viewport::unzoomed(f64::from(req.width), f64::from(req.height)));
                                 // 3. Re-cap the stream to match. The other half:
                                 //    a matching cap is what keeps the frame 1:1
                                 //    instead of a downscale of the new render.
@@ -2065,7 +2149,6 @@ async fn drive(
                                 // 4. A static page emits NO frames (gotcha #1),
                                 //    so without a still the resize would be
                                 //    invisible until something moved.
-                                let meta = seed_metadata(req.width, req.height);
                                 if let Ok(still) = ctx.screenshot().await {
                                     if socket.send(ServerMsg::Frame { data: &still, metadata: &meta }.to_frame()).await.is_err() {
                                         return Outcome::SendFailed;
@@ -2074,7 +2157,7 @@ async fn drive(
                                 // 5. And say what it is now looking at — the
                                 //    seed's `Target` was the OLD size, and the
                                 //    url may have moved since.
-                                let url = ctx.current_url().await.unwrap_or_default();
+                                let url = page_url(ctx).await;
                                 if socket
                                     .send(ServerMsg::Target { session, url, width: req.width, height: req.height }.to_frame())
                                     .await
@@ -2419,8 +2502,9 @@ async fn drive(
                                 // to the WINDOW's box; put it back, or every
                                 // click between here and the next good frame
                                 // lands scaled wrong.
-                                viewport = Viewport { width: f64::from(w), height: f64::from(h) };
-                                let meta = seed_metadata(w, h);
+                                let meta = ctx.still_metadata().await;
+                                viewport = Viewport::from_metadata(&meta)
+                                    .unwrap_or_else(|| Viewport::unzoomed(f64::from(w), f64::from(h)));
                                 if let Ok(still) = ctx.screenshot().await {
                                     if socket
                                         .send(ServerMsg::Frame { data: &still, metadata: &meta }.to_frame())
@@ -2602,21 +2686,21 @@ mod tests {
         // The defect: `{}` made `from_metadata` fail, so the clamp stayed at
         // COORD_CEILING and every pre-frame-1 click landed in the wrong place.
         assert!(Viewport::from_metadata(&json!({})).is_none());
-        let meta = seed_metadata(1200, 800);
+        let meta = seed_metadata(1200, 800, 1.0);
         let vp = Viewport::from_metadata(&meta).expect("a mappable seed");
         assert_eq!((vp.width, vp.height), (1200.0, 800.0));
         assert_eq!(meta["offsetTop"], json!(0), "a still has no browser chrome above it");
-        assert_eq!(meta["pageScaleFactor"], json!(1));
+        assert_eq!(meta["pageScaleFactor"], json!(1.0));
         // …and the clamp that follows is the page's, not the 100_000 fallback.
-        assert_eq!(vp.clamp(5_000.0, -1.0), (1200.0, 0.0));
-        assert_eq!(Viewport::default().clamp(5_000.0, 5_000.0), (5_000.0, 5_000.0));
+        assert_eq!(vp.to_page(5_000.0, -1.0), (1200.0, 0.0));
+        assert_eq!(Viewport::default().to_page(5_000.0, 5_000.0), (5_000.0, 5_000.0));
     }
 
     #[test]
     fn a_zero_sized_context_still_yields_a_usable_fallback_clamp() {
         // A context whose metrics we somehow do not know must not produce a
         // metadata box that maps everything to (0, 0).
-        let meta = seed_metadata(0, 0);
+        let meta = seed_metadata(0, 0, 1.0);
         assert!(Viewport::from_metadata(&meta).is_none());
         let vp = Viewport::from_metadata(&meta).unwrap_or_default();
         assert_eq!(vp.width, COORD_CEILING);
@@ -2624,7 +2708,7 @@ mod tests {
 
     #[test]
     fn a_tap_becomes_a_clamped_left_press() {
-        let vp = Viewport { width: 400.0, height: 300.0 };
+        let vp = Viewport::unzoomed(400.0, 300.0);
         let msg = parse(r#"{"type":"mouse","kind":"down","x":9999,"y":-5}"#);
         let (method, params) = to_cdp(&msg, vp).expect("a CDP call");
         assert_eq!(method, "Input.dispatchMouseEvent");
@@ -2648,9 +2732,117 @@ mod tests {
     fn non_finite_coordinates_never_reach_cdp() {
         // `NaN`/`Infinity` are not JSON literals, but a client can produce them
         // as an overflowing float; the clamp is the guard either way.
-        let vp = Viewport { width: 100.0, height: 100.0 };
-        assert_eq!(vp.clamp(f64::NAN, f64::INFINITY), (0.0, 0.0));
-        assert_eq!(vp.clamp(-1.0, 1e300), (0.0, 100.0));
+        let vp = Viewport::unzoomed(100.0, 100.0);
+        assert_eq!(vp.to_page(f64::NAN, f64::INFINITY), (0.0, 0.0));
+        assert_eq!(vp.to_page(-1.0, 1e300), (0.0, 100.0));
+        // …and a zoomed page divides only what survived the clamp.
+        let zoomed = Viewport { scale: 0.5, ..vp };
+        assert_eq!(zoomed.to_page(f64::NAN, f64::NEG_INFINITY), (0.0, 0.0));
+        assert_eq!(zoomed.to_page(-1.0, 1e300), (0.0, 200.0));
+    }
+
+    // ── glass px → Input px (the zoomed page) ───────────────────────────────
+    //
+    // Measured against Chrome for Testing 159 in a 402×700 mobile box: an
+    // `Input.dispatch*` point arrives at `clientX = visualViewport.offsetLeft +
+    // x`, in the page's CSS px. A glass point `g` shows the page at
+    // `offsetLeft + g / scale`, so the dispatch point is `g / scale`.
+
+    /// A 980px desktop page drawn into a 402px phone: the reported bug.
+    fn zoomed_out() -> Viewport {
+        Viewport::from_metadata(&json!({
+            "deviceWidth": 402, "deviceHeight": 700,
+            "pageScaleFactor": 0.41020408272743225, "offsetTop": 0,
+        }))
+        .expect("a viewport")
+    }
+
+    #[test]
+    fn a_tap_on_a_zoomed_out_page_lands_on_what_is_drawn_there() {
+        // Button B is drawn at layout (700,250); on the glass that is
+        // (287.1,102.6). Sent as-is it arrived at clientX 287 — on nothing.
+        let msg = parse(r#"{"type":"mouse","kind":"down","x":287.14285714285717,"y":102.55102040816327}"#);
+        let (_, params) = to_cdp(&msg, zoomed_out()).unwrap();
+        let (x, y) = (params["x"].as_f64().unwrap(), params["y"].as_f64().unwrap());
+        assert!((x - 700.0).abs() < 1e-3 && (y - 250.0).abs() < 1e-3, "({x},{y})");
+        // The touch path maps the same way.
+        let touch = parse(r#"{"type":"touch","kind":"start","x":287.14285714285717,"y":102.55102040816327}"#);
+        let (_, params) = to_cdp(&touch, zoomed_out()).unwrap();
+        let tx = params["touchPoints"][0]["x"].as_f64().unwrap();
+        assert!((tx - 700.0).abs() < 1e-3, "{params}");
+    }
+
+    #[test]
+    fn the_clamp_on_a_zoomed_out_page_is_its_full_width_not_the_glass_width() {
+        // The old clamp sat at 402 page px: everything right of it — 578 of
+        // the page's 980 px — was unreachable.
+        let vp = zoomed_out();
+        let (x, y) = vp.to_page(402.0, 700.0);
+        assert!((x - 980.0).abs() < 1e-3, "the right edge of the glass is the page's: {x}");
+        assert!((y - 1706.467).abs() < 1e-2, "{y}");
+        // Off the glass still clamps — to the far edge, in page px.
+        let (x, _) = vp.to_page(9_999.0, 0.0);
+        assert!((x - 980.0).abs() < 1e-3, "{x}");
+        let (x, y) = vp.to_page(-50.0, -1.0);
+        assert_eq!((x, y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_tap_on_a_zoomed_in_page_is_divided_too() {
+        // initial-scale=2: (260,240) on the glass is (130,120) on the page —
+        // the iOS team's measurement; sent as-is it missed the button.
+        let vp = Viewport::from_metadata(&json!({ "deviceWidth": 402, "deviceHeight": 700, "pageScaleFactor": 2 })).unwrap();
+        assert_eq!(vp.to_page(260.0, 240.0), (130.0, 120.0));
+        // The far edge of the glass is the far edge of the visual viewport.
+        assert_eq!(vp.to_page(402.0, 700.0), (201.0, 350.0));
+    }
+
+    #[test]
+    fn at_scale_one_the_payload_is_byte_for_byte_what_it_always_was() {
+        // Every desktop viewer. Float noise around 1 is 1, so a page reporting
+        // 1.0000000001 does not move anybody's click by a ulp.
+        for scale in [json!(1), json!(1.0), json!(1.000_000_01), json!(0.999_999_99)] {
+            let vp = Viewport::from_metadata(&json!({ "deviceWidth": 1200, "deviceHeight": 800, "pageScaleFactor": scale })).unwrap();
+            let msg = parse(r#"{"type":"mouse","kind":"down","x":123.456,"y":78.9}"#);
+            let (_, params) = to_cdp(&msg, vp).unwrap();
+            assert_eq!(params["x"], json!(123.456), "{scale}");
+            assert_eq!(params["y"], json!(78.9), "{scale}");
+        }
+        // No `pageScaleFactor` at all (an old still) is scale 1 as well.
+        let vp = Viewport::from_metadata(&json!({ "deviceWidth": 1200, "deviceHeight": 800 })).unwrap();
+        assert_eq!(vp.scale, 1.0);
+    }
+
+    #[test]
+    fn a_garbage_zoom_reads_as_one_and_stays_bounded() {
+        for bad in [json!(0), json!(-2), json!("2"), json!(null)] {
+            let vp = Viewport::from_metadata(&json!({ "deviceWidth": 402, "deviceHeight": 700, "pageScaleFactor": bad })).unwrap();
+            assert_eq!(vp.scale, 1.0, "{bad}");
+        }
+        assert_eq!(sane_page_scale(f64::NAN), 1.0);
+        assert_eq!(sane_page_scale(f64::INFINITY), 1.0);
+        // A tiny-but-positive zoom is bounded, so the page point is finite.
+        let vp = Viewport::from_metadata(&json!({ "deviceWidth": 402, "deviceHeight": 700, "pageScaleFactor": 1e-300 })).unwrap();
+        let (x, y) = vp.to_page(402.0, 700.0);
+        assert!(x.is_finite() && y.is_finite());
+        assert_eq!(x, 402.0 / MIN_PAGE_SCALE);
+        let vp = Viewport::from_metadata(&json!({ "deviceWidth": 402, "deviceHeight": 700, "pageScaleFactor": 1e300 })).unwrap();
+        assert_eq!(vp.scale, MAX_PAGE_SCALE);
+    }
+
+    #[test]
+    fn a_still_carries_the_real_zoom_and_the_mapping_follows_it() {
+        // The second half of the bug: stills said `pageScaleFactor: 1` whatever
+        // the page was drawn at, and a static page sends nothing else after
+        // attach — so the client and the input mapping both believed scale 1.
+        let meta = seed_metadata(402, 700, 0.41020408272743225);
+        assert_eq!(meta["pageScaleFactor"], json!(0.41020408272743225));
+        assert_eq!((meta["deviceWidth"].clone(), meta["deviceHeight"].clone()), (json!(402), json!(700)));
+        let vp = Viewport::from_metadata(&meta).unwrap();
+        assert!((vp.to_page(287.14285714285717, 0.0).0 - 700.0).abs() < 1e-3);
+        // A failed read is the old claim, never a garbage value on the wire.
+        assert_eq!(seed_metadata(402, 700, f64::NAN)["pageScaleFactor"], json!(1.0));
+        assert_eq!(seed_metadata(402, 700, 0.0)["pageScaleFactor"], json!(1.0));
     }
 
     #[test]

@@ -24,8 +24,13 @@ const nodeDescription = `function(){
     hit:!!hit&&(element===hit||element.contains(hit)||hit.contains(element))};
 }`;
 
-export function createCdpController({send, origin, check, onMainNavigation, hideUi}) {
-  let generation = 0, mainFrame = null, refs = new Map(), serial = 0;
+// `navigable(url)` returns null when the binding may go there, or the refusal
+// code ('origin_changed' / 'blocked_site'). Without it: exact `origin` only.
+// `generation` starts element refs past those of an earlier controller for
+// the same tab, so a ref from before a re-attach never names a new element.
+export function createCdpController({send, origin, navigable=url=>new URL(url).origin===origin?null:'origin_changed', check, onMainNavigation, generation:firstGeneration=0}) {
+  const refuse=(why,message)=>error(why,why==='blocked_site'?'Agents may not open this website (accounts, payments, banks, government, password managers or Supermux itself).':message);
+  let generation = firstGeneration, mainFrame = null, refs = new Map(), serial = 0;
   const childSessions = new Map(), contexts = new Map(), initialization = new Set();
   const frameDocuments = new Map(), frameParents = new Map();
   const scope = frame => ({sessionId: contexts.get(frame)?.sessionId||childSessions.get(frame)||undefined, contextId: contexts.get(frame)?.id});
@@ -35,6 +40,18 @@ export function createCdpController({send, origin, check, onMainNavigation, hide
     await send('DOM.enable', {}, sessionId);
     await send('Target.setAutoAttach', {autoAttach:true,waitForDebuggerOnStart:false,flatten:true,filter:[{type:'iframe',exclude:false},{exclude:true}]}, sessionId);
   }
+  // True when `frame` is `root` or nested inside it.
+  function within(frame, root) {
+    for(let current=frame,depth=0;current&&depth<64;current=frameParents.get(current),depth++)if(current===root)return true;
+    return false;
+  }
+  // Only refs in a frame whose document changed (or inside such a frame) go
+  // stale; a lazy or navigating iframe elsewhere leaves other refs usable.
+  function invalidate(root) {
+    if(!root||root===mainFrame){refs.clear();generation++;return;}
+    for(const entry of refs.values())if(within(entry.frame,root))entry.stale=true;
+  }
+  const sessionFrames = sessionId => sessionId ? [...childSessions].filter(([,id])=>id===sessionId).map(([frame])=>frame) : [mainFrame];
   async function initialize() {
     await initSession();
     mainFrame = (await send('Page.getFrameTree')).frameTree.frame.id;
@@ -53,15 +70,16 @@ export function createCdpController({send, origin, check, onMainNavigation, hide
       initialization.add(pending);pending.finally(()=>initialization.delete(pending));
     }
     if (method === 'Target.detachedFromTarget') {
-      for(const [frame,id] of childSessions) if(id===params.sessionId) {childSessions.delete(frame);contexts.delete(frame);frameDocuments.delete(frame);}
-      refs.clear();generation++;
+      for(const frame of sessionFrames(params.sessionId)) {invalidate(frame);childSessions.delete(frame);contexts.delete(frame);frameDocuments.delete(frame);}
     }
     if (method === 'Page.frameNavigated') {
       const frame=params.frame;frameDocuments.set(frame.id,frame.loaderId);if(frame.parentId)frameParents.set(frame.id,frame.parentId);
-      refs.clear();generation++;
-      if(!sessionId&&!frame.parentId){mainFrame=frame.id;onMainNavigation(frame.url);}
+      if(!sessionId&&!frame.parentId){refs.clear();generation++;mainFrame=frame.id;onMainNavigation(frame.url);}
+      else invalidate(frame.id);
     }
-    if (method === 'DOM.documentUpdated') {refs.clear();generation++;}
+    if (method === 'Page.frameDetached') invalidate(params.frameId);
+    // A session's DOM reset replaces the document of that session's root frame.
+    if (method === 'DOM.documentUpdated') for(const frame of sessionFrames(sessionId)) invalidate(frame);
   }
   async function evaluate(expression, frame, timeout) {
     const target=frame||mainFrame,{sessionId,contextId}=scope(target);
@@ -74,10 +92,31 @@ export function createCdpController({send, origin, check, onMainNavigation, hide
   }
   async function resolve(ref, inspect=true) {
     const entry=refs.get(ref);
-    if(!entry||entry.generation!==generation||entry.document!==frameDocuments.get(entry.frame))throw error('stale_ref','This element reference is stale. Take a fresh snapshot.');
+    if(!entry||entry.stale||entry.generation!==generation||entry.document!==frameDocuments.get(entry.frame))throw error('stale_ref','This element reference is stale. Take a fresh snapshot.');
     if(entry.frame!==mainFrame&&!contexts.has(entry.frame))throw error('stale_frame','This frame changed. Take a fresh snapshot.');
+    try{return await resolveEntry(entry,inspect);}
+    catch(e){
+      // Same document, but a re-render replaced the node: look it up once more.
+      if(e.code!=='stale_ref'||!await refind(entry))throw e;
+      return resolveEntry(entry,inspect);
+    }
+  }
+  // Re-finds a ref's element by its snapshot role and name, only within the
+  // same frame document and only when exactly one element matches.
+  async function refind(entry) {
+    if(!entry.role||!entry.name||entry.stale||entry.document!==frameDocuments.get(entry.frame))return false;
+    if(entry.frame!==mainFrame&&!contexts.has(entry.frame))return false;
+    let nodes;
+    try{nodes=(await send('Accessibility.getFullAXTree',{frameId:entry.frame},scope(entry.frame).sessionId)).nodes;}catch(e){check();if(e.code)throw e;return false;}
+    const matches=(nodes||[]).filter(node=>!node.ignored&&node.backendDOMNodeId&&roleOf(node)===entry.role&&textOf(node.name?.value).slice(0,1500)===entry.name);
+    if(matches.length!==1)return false;
+    entry.backendNodeId=matches[0].backendDOMNodeId;return true;
+  }
+  async function resolveEntry(entry, inspect) {
     const {sessionId,contextId}=scope(entry.frame);
-    const result=await send('DOM.resolveNode',{backendNodeId:entry.backendNodeId,...(contextId?{executionContextId:contextId}:{})},sessionId);
+    let result;
+    try{result=await send('DOM.resolveNode',{backendNodeId:entry.backendNodeId,...(contextId?{executionContextId:contextId}:{})},sessionId);}
+    catch(e){check();if(e.code)throw e;throw error('stale_ref','This element is no longer available. Take a fresh snapshot.');}
     const objectId=result.object?.objectId;
     if(!objectId)throw error('stale_ref','This element is no longer available. Take a fresh snapshot.');
     let info;
@@ -143,7 +182,7 @@ export function createCdpController({send, origin, check, onMainNavigation, hide
         const {root}=await send('DOM.getDocument',{depth:-1,pierce:true},sessionId),excluded=new Set(),passwords=new Set();
         function filter(node,blocked=false,password=false){
           const attributes=node.attributes||[],attrs={};for(let i=0;i<attributes.length;i+=2)attrs[attributes[i]]=attributes[i+1];
-          blocked=blocked||Object.hasOwn(attrs,'data-supermux-overlay')||Object.hasOwn(attrs,'data-supermux-control');
+          blocked=blocked||Object.hasOwn(attrs,'data-supermux-overlay')||Object.hasOwn(attrs,'data-supermux-control')||Object.hasOwn(attrs,'data-supermux-secret');
           password=password||attrs.type?.toLowerCase()==='password';
           if(blocked)excluded.add(node.backendNodeId);if(password)passwords.add(node.backendNodeId);
           for(const child of [...(node.children||[]),...(node.shadowRoots||[]),...(node.contentDocument?[node.contentDocument]:[])])filter(child,blocked,password);
@@ -157,7 +196,7 @@ export function createCdpController({send, origin, check, onMainNavigation, hide
         if(node.ignored||!node.backendDOMNodeId||excluded.has(node.backendDOMNodeId)||['none','generic','InlineTextBox'].includes(role)||(!name&&!node.value))continue;
         if(nodes.length>=1200){truncated=true;break;}
         const ref=`p${generation}-f${index}-e${++serial}`;
-        const entry={generation,frame:frame.id,document:frameDocuments.get(frame.id),backendNodeId:node.backendDOMNodeId};
+        const entry={generation,frame:frame.id,document:frameDocuments.get(frame.id),backendNodeId:node.backendDOMNodeId,role,name};
         refs.set(ref,entry);const item={ref,frame:frame.id,role,name};
         if(!passwords.has(node.backendDOMNodeId)&&node.value?.value!==undefined)item.value=textOf(node.value.value).slice(0,1500);
         if(node.properties?.some(p=>p.name==='disabled'&&p.value?.value))item.disabled=true;
@@ -260,13 +299,14 @@ export function createCdpController({send, origin, check, onMainNavigation, hide
       let expectedLoader,expectedUrl;
       if(step.action==='navigate'){
         const url=new URL(boundedText(step.url,8192,'URL'));
-        if(url.origin!==origin||url.username||url.password)throw error('origin_changed','Navigation must stay on this paired website.');
+        if(url.username||url.password)throw error('origin_changed','Navigation must stay on this paired website.');
+        const why=navigable(url.href);if(why)throw refuse(why,'Navigation must stay on this paired website.');
         const result=await send('Page.navigate',{url:url.href});if(result.errorText)throw error('navigation_failed',result.errorText);
         expectedLoader=result.loaderId;expectedUrl=url.href;
       }else if(step.action==='back'){
         const history=await send('Page.getNavigationHistory'),previous=history.entries[history.currentIndex-1];
         if(!previous)throw error('no_history','There is no previous page.');
-        if(new URL(previous.url).origin!==origin)throw error('origin_changed','The previous page belongs to another website.');
+        const why=navigable(previous.url);if(why)throw refuse(why,'The previous page belongs to another website.');
         expectedUrl=previous.url;
         await send('Page.navigateToHistoryEntry',{entryId:previous.id});
       }else await send('Page.reload');
@@ -285,21 +325,18 @@ export function createCdpController({send, origin, check, onMainNavigation, hide
       await send('Page.handleJavaScriptDialog',{accept:step.accept,...(step.prompt_text!==undefined?{promptText:boundedText(step.prompt_text,16384,'prompt text')}: {})});return {handled:true};
     }
     if(step.action==='screenshot'){
-      await hideUi(true);
-      try{
-        const viewport=await evaluate('({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})');
-        const metrics=await send('Page.getLayoutMetrics'),visual=metrics.cssVisualViewport||metrics.visualViewport;
-        let scale=Math.min(1,1800/(viewport.width*viewport.dpr),1200/(viewport.height*viewport.dpr));
-        for(let attempt=0;attempt<5;attempt++){
-          const result=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false,clip:{x:visual.pageX,y:visual.pageY,width:viewport.width,height:viewport.height,scale}});
-          if(result.data.length*0.75<=4*1024*1024){
-            const binary=atob(result.data),view=new DataView(Uint8Array.from(binary.slice(0,24),c=>c.charCodeAt(0)).buffer);
-            return {mime:'image/png',data_base64:result.data,width:view.getUint32(16),height:view.getUint32(20)};
-          }
-          scale*=0.7;
+      const viewport=await evaluate('({width:innerWidth,height:innerHeight,dpr:devicePixelRatio})');
+      const metrics=await send('Page.getLayoutMetrics'),visual=metrics.cssVisualViewport||metrics.visualViewport;
+      let scale=Math.min(1,1800/(viewport.width*viewport.dpr),1200/(viewport.height*viewport.dpr));
+      for(let attempt=0;attempt<5;attempt++){
+        const result=await send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false,clip:{x:visual.pageX,y:visual.pageY,width:viewport.width,height:viewport.height,scale}});
+        if(result.data.length*0.75<=4*1024*1024){
+          const binary=atob(result.data),view=new DataView(Uint8Array.from(binary.slice(0,24),c=>c.charCodeAt(0)).buffer);
+          return {mime:'image/png',data_base64:result.data,width:view.getUint32(16),height:view.getUint32(20)};
         }
-        throw error('result_too_large','Screenshot could not fit the 4 MiB image budget.');
-      }finally{await hideUi(false);}
+        scale*=0.7;
+      }
+      throw error('result_too_large','Screenshot could not fit the 4 MiB image budget.');
     }
   }
   return {initialize,event,execute};

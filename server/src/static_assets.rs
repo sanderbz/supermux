@@ -94,10 +94,52 @@ pub fn router_for(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// The version in the embedded extension's `manifest.json`, read from the ZIP
+/// itself so the download name can never disagree with what is inside.
+static BROWSER_EXTENSION_VERSION: std::sync::LazyLock<Option<String>> =
+    std::sync::LazyLock::new(|| zip_manifest_version(BROWSER_EXTENSION_ZIP));
+
+/// `version` from `manifest.json` in a ZIP whose entries are stored
+/// uncompressed (how `extension/scripts/package.mjs` writes it). `None` when the
+/// entry is missing, compressed, or not a plain version string.
+fn zip_manifest_version(zip: &[u8]) -> Option<String> {
+    let le16 = |at: usize| zip.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let le32 = |at: usize| zip.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let mut at = 0;
+    while le32(at)? == 0x0403_4b50 {
+        let (method, size) = (le16(at + 8)?, le32(at + 18)?);
+        let (name_len, extra_len) = (le16(at + 26)?, le16(at + 28)?);
+        let name = zip.get(at + 30..at + 30 + name_len)?;
+        let data = at + 30 + name_len + extra_len;
+        if name == b"manifest.json" {
+            if method != 0 {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_slice(zip.get(data..data + size)?).ok()?;
+            let version = v.get("version")?.as_str()?;
+            let plain = !version.is_empty()
+                && version.len() <= 32
+                && version.bytes().all(|c| c.is_ascii_digit() || c == b'.');
+            return plain.then(|| version.to_string());
+        }
+        at = data + size;
+    }
+    None
+}
+
+/// `supermux-chrome-<version>.zip`, so the owner can see which build a
+/// downloaded file is; the old fixed name if the version cannot be read.
+fn browser_extension_filename() -> String {
+    match BROWSER_EXTENSION_VERSION.as_deref() {
+        Some(v) => format!("supermux-chrome-{v}.zip"),
+        None => "supermux-browser-extension.zip".to_string(),
+    }
+}
+
 async fn download_browser_extension() -> Response {
     Response::builder()
         .header(header::CONTENT_TYPE, "application/zip")
-        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"supermux-browser-extension.zip\"")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", browser_extension_filename()))
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::CONTENT_LENGTH, BROWSER_EXTENSION_ZIP.len().to_string())
         .body(Body::from(BROWSER_EXTENSION_ZIP))
@@ -452,7 +494,13 @@ mod tests {
         ).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         assert_eq!(response.headers()["content-type"], "application/zip");
-        assert_eq!(response.headers()["content-disposition"], "attachment; filename=\"supermux-browser-extension.zip\"");
+        // The name carries the version inside the ZIP (the packaged manifest).
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/../extension/src/manifest.json"))).unwrap();
+        let version = manifest["version"].as_str().unwrap();
+        assert_eq!(super::BROWSER_EXTENSION_VERSION.as_deref(), Some(version));
+        assert_eq!(response.headers()["content-disposition"],
+            format!("attachment; filename=\"supermux-chrome-{version}.zip\"").as_str());
         assert_eq!(response.headers()["cache-control"], "no-cache");
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(bytes.as_ref(), super::BROWSER_EXTENSION_ZIP);
@@ -460,6 +508,32 @@ mod tests {
         assert!(bytes.windows(13).any(|part| part == b"manifest.json"));
         state.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn zip_manifest_version_rejects_what_it_cannot_trust() {
+        // A stored entry with a plain version reads; anything else is None.
+        fn zip(name: &str, method: u16, data: &[u8]) -> Vec<u8> {
+            let mut z = Vec::new();
+            z.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            z.extend_from_slice(&[20, 0, 0, 0]);
+            z.extend_from_slice(&method.to_le_bytes());
+            z.extend_from_slice(&[0; 8]);
+            z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(name.as_bytes());
+            z.extend_from_slice(data);
+            z
+        }
+        let mut two = zip("content.js", 0, b"x");
+        two.extend(zip("manifest.json", 0, br#"{"version":"1.2.3"}"#));
+        assert_eq!(super::zip_manifest_version(&two).as_deref(), Some("1.2.3"));
+        assert_eq!(super::zip_manifest_version(&zip("manifest.json", 8, br#"{"version":"1.2.3"}"#)), None);
+        assert_eq!(super::zip_manifest_version(&zip("manifest.json", 0, br#"{"version":"1.2\"x"}"#)), None);
+        assert_eq!(super::zip_manifest_version(&zip("other.json", 0, br#"{"version":"1.2.3"}"#)), None);
+        assert_eq!(super::zip_manifest_version(b"not a zip"), None);
     }
 
     // ── frontend-sha parse (the client-reload freshness signal) ────────────────

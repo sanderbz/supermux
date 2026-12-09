@@ -20,6 +20,7 @@
 pub mod activity;
 pub mod auto_actions;
 pub mod chat;
+pub mod claude_account;
 pub mod company_inbox;
 pub mod connect_ask;
 pub mod connector_config;
@@ -28,6 +29,7 @@ pub mod host_pool;
 pub mod lifecycle;
 pub mod login;
 pub mod memory;
+pub mod model_name;
 pub mod move_company;
 pub mod pty;
 pub mod pty_state;
@@ -323,6 +325,9 @@ pub struct SessionView {
     /// company switcher reads it to scope the roster client-side. Always present
     /// on the wire (serialised as `null` for a main bot).
     pub company_id: Option<i64>,
+    /// The host this session runs on, or `null` on this machine. The client's chat eligibility
+    /// reads it: without it a remote session looked local and got a chat surface it cannot have.
+    pub host_id: Option<i64>,
     /// Which terminal backend drives this session (migration 0024): `"tmux"` or
     /// `"native"`. ADDITIVE field — always present, `"tmux"` for the entire
     /// existing fleet, so no client that ignores it sees any change. Exposed so
@@ -510,6 +515,19 @@ pub struct SessionView {
     /// behind it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_limits: Option<RateLimits>,
+    /// The model the session's MAIN agent is on right now: the statusline when
+    /// the tap is on, else the transcript's last main-agent signal (its last
+    /// reply's `message.model`, or a later `/model` answer) written since the
+    /// current start. Not [`model`](Self::model), which is only the launch-line
+    /// `--model` and goes stale the moment someone runs `/model`.
+    ///
+    /// Main agent only by construction: the statusline is session-keyed (a
+    /// teammate's lands on a member key, `statusline_store_key`) and the
+    /// transcript plane skips sidechain and subagent-file lines. Absent until
+    /// one of the two has said something — and the transcript plane is only
+    /// read while a chat view holds the tailer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_model: Option<LiveModel>,
     /// The user's last sent prompt to this session (≤200 chars, control chars
     /// stripped), as captured by `db::sessions::set_last_send`. `None` when the
     /// session has never received a submission. Drives the last-prompt recall
@@ -536,6 +554,49 @@ pub struct ErrorInfo {
     pub error_type: String,
     /// The human-readable error message (may be empty).
     pub message: String,
+}
+
+/// The `SessionView.live_model` shape: Claude Code's own `model` object from
+/// the statusline payload, verbatim (`{"id":"claude-fable-5-2","display_name":
+/// "Fable 5.2"}`, live-captured on 2.1.326). The client shortens the display
+/// name for the header chip; the id is what it matches picker rows against.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LiveModel {
+    pub id: String,
+    /// `display_name`; derived from the id (`model_name::display_for_id`) when
+    /// a payload carries none, so it is always a display name.
+    pub display_name: String,
+}
+
+impl LiveModel {
+    /// `None` when the snapshot names no model id — an alien or clipped
+    /// payload says nothing, and a chip that guessed would be worse than none.
+    pub fn from_statusline(s: &chat::statusline::Statusline) -> Option<Self> {
+        let id = s.model_id.as_deref().map(str::trim).filter(|v| !v.is_empty())?;
+        let display_name = s
+            .model_display
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| model_name::display_for_id(id));
+        Some(Self { id: id.to_string(), display_name })
+    }
+
+    /// From a transcript model signal (`chat::parser::model_signal`): an id
+    /// off an assistant record, or the display name off a `/model` answer.
+    /// The other half is derived in `model_name`, the one naming place.
+    pub fn from_transcript(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        Some(if raw.starts_with("claude-") {
+            Self { id: raw.to_string(), display_name: model_name::display_for_id(raw) }
+        } else {
+            Self { id: model_name::id_for_display(raw), display_name: raw.to_string() }
+        })
+    }
 }
 
 /// The `SessionView.rate_limits` shape — the two buckets Claude Code's
@@ -640,6 +701,10 @@ fn view(
     // for this session. Threaded in rather than fetched here so `view` stays a
     // pure function of its arguments (every caller already holds the state).
     statusline: Option<chat::statusline::Statusline>,
+    // The main agent's model as its transcript last named it — the
+    // `live_model` fallback when there is no statusline. Threaded in for the
+    // same reason as `statusline`.
+    transcript_model: Option<LiveModel>,
 ) -> SessionView {
     let last_status = rt.map(|r| r.last_status.as_str()).unwrap_or("unknown");
     let last_capture = rt.map(|r| r.last_capture.as_str()).unwrap_or("");
@@ -685,6 +750,7 @@ fn view(
         // The read-path addition host_id never got: the switcher reads this to
         // scope the roster. NULL for a main bot; the whole existing fleet.
         company_id: s.company_id,
+        host_id: s.host_id,
         // Rows written before migration 0024 (and the test-only
         // `insert_minimal`) can read back empty; present them as the tmux
         // default so the field is never blank on the wire.
@@ -741,6 +807,13 @@ fn view(
         blocked: pty.blocked,
         limit_warning: pty.warning,
         rate_limits: statusline.as_ref().and_then(RateLimits::from_statusline),
+        // The statusline when the tap is on (it re-fires the instant a pick
+        // lands, and it is the main pane's by construction), else the
+        // transcript's last word.
+        live_model: statusline
+            .as_ref()
+            .and_then(LiveModel::from_statusline)
+            .or(transcript_model),
         // Last user prompt + its epoch. Pair them: either both Some, or both
         // None (no submission yet). The DB stores empty string + 0 as the
         // "never sent" sentinel.
@@ -1087,6 +1160,7 @@ pub async fn list(state: &AppState) -> Result<Vec<SessionView>, AppError> {
                 state.subagents_live(&s.name),
                 state.agent_rows_now(&s.name),
                 state.statusline(&s.name),
+                state.transcript_model(&s.name),
             )
         })
         .collect())
@@ -1104,6 +1178,7 @@ pub async fn get(state: &AppState, name: &str) -> Result<SessionView, AppError> 
         state.subagents_live(name),
         state.agent_rows_now(name),
         state.statusline(name),
+        state.transcript_model(name),
     ))
 }
 
@@ -1128,6 +1203,7 @@ pub async fn list_archived(state: &AppState) -> Result<Vec<SessionView>, AppErro
                 state.subagents_live(&s.name),
                 state.agent_rows_now(&s.name),
                 state.statusline(&s.name),
+                state.transcript_model(&s.name),
             )
         })
         .collect())
@@ -1158,6 +1234,15 @@ pub async fn purge(state: &AppState, name: &str) -> Result<(), AppError> {
         // Raced with another purge/unarchive between the guard and the DELETE.
         return Err(AppError::NotFound(format!("session '{name}'")));
     }
+    // The same grant sweep as `delete`: the row is gone, so its own grants must
+    // not wait for a later session with this name.
+    if let Err(e) =
+        db::connectors::delete_grants_for_sessions(&state.pool, &[name.to_string()]).await
+    {
+        tracing::warn!(session = %name, error = %e, "purge: could not drop connector grants");
+    }
+
+    crate::agents::library::cleanup(&state.config.data_dir, name).await;
 
     // Audit row — every destructive HTTP call records an entry. `purge` is the
     // hardest-destructive session op (the row AND its archived scrollback are
@@ -1297,6 +1382,12 @@ pub struct CreateInput {
     /// Default [`GUARD_QUIET_SECS`].
     #[serde(default)]
     pub max_quiet_secs: Option<i64>,
+    /// Connector ids to grant to the new session (plain session-level grants,
+    /// exactly what `POST /api/connectors/{id}/grant` writes). Every id is
+    /// checked BEFORE the row is created: an invalid or unknown id is a 400 and
+    /// nothing is created. Consumed by the HTTP handler, not by [`create`].
+    #[serde(default)]
+    pub connectors: Option<Vec<String>>,
 }
 
 /// Default quiet bound for `unless_live_prefix`, seconds: 120 minutes,
@@ -1600,7 +1691,17 @@ pub async fn delete(state: &AppState, name: &str) -> Result<(), AppError> {
     // Close its open asks first (rev + `closed` frame each); the closed rows
     // outlive the session row so `GET /api/asks?since=` replays the close.
     crate::asks::close_for_session_removed(state, name).await;
+    crate::agents::library::cleanup(&state.config.data_dir, name).await;
     db::sessions::delete(&state.pool, name).await?;
+    // `session_connectors` has no FK on `session_name`, so the session's OWN
+    // grants would outlive it and silently re-attach to a later session that
+    // reuses the name. Only rows keyed on this slug: the `*` and `@company:`
+    // tiers are never a session name. Best-effort, the row is already gone.
+    if let Err(e) =
+        db::connectors::delete_grants_for_sessions(&state.pool, &[name.to_string()]).await
+    {
+        tracing::warn!(session = %name, error = %e, "delete: could not drop connector grants");
+    }
 
     // Audit row — every destructive HTTP call records an entry. `delete` is
     // harder-destructive than `archive` (the row is gone, not just
@@ -1787,6 +1888,14 @@ pub struct ConfigInput {
     /// Stored as a JSON array. Nothing injects it yet, so unlike model/memory it
     /// does NOT set `restart_required`.
     pub skills: Option<Vec<String>>,
+    /// Move this session to another Claude login (migration 0041's column):
+    /// the dir exported as `CLAUDE_CONFIG_DIR` at launch. Same validation as on
+    /// create (absolute, existing, `[A-Za-z0-9._/-]`). `Some("")` returns it to
+    /// the host default. A launch-line change: `restart_required: true`, and the
+    /// live agent keeps its login until its next start. Refused for a remote-host
+    /// row, and for a session with a conversation when the new dir does not share
+    /// the transcript tree (the restart would come up without that conversation).
+    pub config_dir: Option<String>,
 }
 
 pub async fn config_patch(
@@ -1986,6 +2095,45 @@ pub async fn config_patch(
         db::sessions::set_skills(&state.pool, &current, &json).await?;
         changed = true;
     }
+    if let Some(v) = patch.config_dir {
+        let row = db::sessions::get(&state.pool, &current)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("session '{current}' not found")))?;
+        let value = if v.trim().is_empty() {
+            String::new()
+        } else {
+            valid_config_dir(&v).map_err(AppError::BadRequest)?
+        };
+        if !value.is_empty() && row.host_id.is_some() {
+            return Err(AppError::BadRequest(
+                "config_dir is local-only; a remote-host session cannot take one".into(),
+            ));
+        }
+        if !value.is_empty() && !lifecycle::launches_claude(&row.provider) {
+            return Err(AppError::BadRequest(format!(
+                "config_dir only applies to Claude sessions, not '{}'",
+                row.provider
+            )));
+        }
+        // Keep the conversation: a session that has one must land on a dir that
+        // reads the same transcript tree, or its restart would boot fresh.
+        if !row.cc_conversation_id.trim().is_empty() {
+            let home = crate::claude_tools::atomic::claude_config_dir();
+            let from = claude_account::effective_home(&row.config_dir, &home);
+            let to = claude_account::effective_home(&value, &home);
+            if !claude_account::shares_transcripts(&from, &to) {
+                return Err(AppError::BadRequest(format!(
+                    "config_dir '{}' does not share this session's transcripts ({}/projects); \
+                     link its projects/ to the current one first, or the restart loses the conversation",
+                    to.display(),
+                    from.display()
+                )));
+            }
+        }
+        db::sessions::set_config_dir(&state.pool, &current, &value).await?;
+        restart_required = true;
+        changed = true;
+    }
     if patch.toggle_pin.is_some() {
         db::sessions::toggle_pin(&state.pool, &current).await?;
         changed = true;
@@ -2151,6 +2299,15 @@ async fn create_handler(
     //     cannot even learn another company exists by probing create).
     // Owner/admin (Scope::All) are unrestricted — any/no company as before.
     if let crate::scope::Scope::Company(hc) = crate::scope::Scope::of(ctx.0.as_ref()) {
+        // Which Claude login a bot boots on is the owner's decision, at create
+        // exactly as at PATCH /config: the dir is granted read-write inside the
+        // company jail, so a member naming any existing directory here would
+        // widen their own bot's sandbox to it. Members get the host default.
+        if input.config_dir.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+            return Err(AppError::Forbidden(
+                "only the owner can choose which Claude login a session uses".into(),
+            ));
+        }
         match input.company_id {
             None => input.company_id = Some(hc),
             Some(c) if c == hc => {}
@@ -2160,11 +2317,32 @@ async fn create_handler(
         }
     }
     let prompt = input.prompt.take().filter(|p| !p.trim().is_empty());
+    // Validate every requested connector BEFORE the row exists, so a bad id
+    // creates nothing.
+    let connector_ids = match input.connectors.take() {
+        Some(ids) => crate::connectors::api::check_grantable(&state, &ids).await?,
+        None => Vec::new(),
+    };
     let v = create(&state, input).await?;
+    // Grant before the boot below, so the first launch line already carries
+    // them. A grant that still fails (e.g. the catalog card vanished between
+    // the check and here) deletes the just-created session: no half state.
+    for id in &connector_ids {
+        if let Err(e) =
+            crate::connectors::api::grant_to_session(&state, ctx.0.as_ref(), id, &v.name).await
+        {
+            if let Err(de) = delete(&state, &v.name).await {
+                tracing::warn!(session = %v.name, error = %de, "create rollback: delete failed");
+            }
+            return Err(e);
+        }
+    }
     if let Some(p) = prompt {
         lifecycle::start(&state, &v.name, Some(&p)).await?;
     }
-    Ok((StatusCode::CREATED, ok(v)))
+    let mut data = serde_json::to_value(&v).map_err(|e| AppError::Internal(e.into()))?;
+    data["connectors"] = json!(connector_ids);
+    Ok((StatusCode::CREATED, ok(data)))
 }
 
 async fn delete_handler(
@@ -2221,6 +2399,16 @@ async fn config_handler(
     ctx: crate::scope::OptCtx,
     Json(mut input): Json<ConfigInput>,
 ) -> Result<Json<Envelope<SessionView>>, AppError> {
+    // Which Claude login a bot boots on is an owner decision: the dir is granted
+    // read-write inside the company jail and carries that login's credentials,
+    // so a company-scoped member may not point a bot at another one.
+    if input.config_dir.is_some()
+        && matches!(crate::scope::Scope::of(ctx.0.as_ref()), crate::scope::Scope::Company(_))
+    {
+        return Err(AppError::Forbidden(
+            "only the owner can move a session to another Claude login".into(),
+        ));
+    }
     if input.dir.is_some() {
         // Workspace changes serialize with feedback capture and final delivery.
         let lock = state.lock_for(&name);
@@ -2266,6 +2454,8 @@ async fn stop_handler(
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     lifecycle::stop(&state, &name).await?;
+    // A deliberate Stop: a boot audit a crash cut short must not bring it back.
+    auto_actions::forget_pending_audit(&state.config.data_dir, &name);
     // Stop is async-shaped → 202 Accepted.
     Ok((StatusCode::ACCEPTED, Json(json!({ "ok": true }))))
 }
@@ -2914,6 +3104,32 @@ mod tests {
     }
 
     #[test]
+    fn live_model_carries_the_statuslines_model_object() {
+        // Live-captured on Claude Code 2.1.326 right after a session-only
+        // `/model` pick: the statusline re-fires at once with the new object.
+        let s = statusline_with(json!({
+            "model": { "id": "claude-fable-5-2", "display_name": "Fable 5.2" }
+        }));
+        assert_eq!(
+            LiveModel::from_statusline(&s),
+            Some(LiveModel { id: "claude-fable-5-2".into(), display_name: "Fable 5.2".into() })
+        );
+    }
+
+    #[test]
+    fn live_model_is_absent_without_an_id_and_derives_a_name_from_the_id() {
+        assert_eq!(LiveModel::from_statusline(&statusline_with(json!({}))), None);
+        assert_eq!(
+            LiveModel::from_statusline(&statusline_with(json!({ "model": { "id": "  " } }))),
+            None
+        );
+        assert_eq!(
+            LiveModel::from_statusline(&statusline_with(json!({ "model": { "id": "claude-x" } }))),
+            Some(LiveModel { id: "claude-x".into(), display_name: "X".into() })
+        );
+    }
+
+    #[test]
     fn rate_limits_reads_both_buckets_and_keeps_claude_codes_units() {
         let s = statusline_with(json!({
             "rate_limits": {
@@ -3490,6 +3706,7 @@ mod tests {
             model: None,
             memory: None,
             skills: None,
+            config_dir: None,
         }
     }
 
@@ -3555,6 +3772,7 @@ mod tests {
                 model: None,
                 memory: None,
                 skills: None,
+                config_dir: None,
             },
         )
         .await
@@ -3599,6 +3817,7 @@ mod tests {
                 model: None,
                 memory: None,
                 skills: None,
+                config_dir: None,
             },
         )
         .await
@@ -3741,6 +3960,7 @@ mod tests {
             model: None,
             memory: None,
             skills: None,
+            config_dir: None,
         }
     }
 
@@ -3776,6 +3996,7 @@ mod tests {
             model: None,
             memory: None,
             skills: None,
+            config_dir: None,
         }
     }
 
@@ -3840,6 +4061,110 @@ mod tests {
         .await
         .expect("known session");
         assert!(out.0.data.events.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ── POST /api/sessions {connectors} ──────────────────────────────────────
+
+    async fn seed_connector(state: &AppState, id: &str) {
+        db::connectors::upsert(&state.pool, id, "mcp_catalog", id, "", "", "[]", "[]", "{}", "{}")
+            .await
+            .unwrap();
+    }
+
+    async fn own_grants(state: &AppState, session: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT connector_id FROM session_connectors WHERE session_name = ? ORDER BY connector_id",
+        )
+        .bind(session)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_with_connectors_grants_them_and_lists_them() {
+        let (state, dir) = test_state().await;
+        seed_connector(&state, "conn-a").await;
+        seed_connector(&state, "conn-b").await;
+        let mut inp = input("granted-bot");
+        inp.runtime = Some("native".into());
+        inp.connectors = Some(vec!["conn-b".into(), "conn-a".into(), "conn-b".into()]);
+
+        let resp = create_handler(State(state.clone()), crate::scope::OptCtx(None), Json(inp))
+            .await
+            .expect("create")
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["name"], "granted-bot");
+        assert_eq!(body["data"]["connectors"], json!(["conn-b", "conn-a"]));
+
+        assert_eq!(own_grants(&state, "granted-bot").await, vec!["conn-a", "conn-b"]);
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'connector.grant'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn create_without_connectors_reports_an_empty_list() {
+        let (state, dir) = test_state().await;
+        let mut inp = input("plain-bot");
+        inp.runtime = Some("native".into());
+        let resp = create_handler(State(state.clone()), crate::scope::OptCtx(None), Json(inp))
+            .await
+            .expect("create")
+            .into_response();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["connectors"], json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn create_with_an_unknown_or_invalid_connector_is_400_and_creates_nothing() {
+        let (state, dir) = test_state().await;
+        seed_connector(&state, "conn-a").await;
+        for bad in ["no-such-connector", "bad id/../x"] {
+            let mut inp = input("never-bot");
+            inp.runtime = Some("native".into());
+            inp.connectors = Some(vec!["conn-a".into(), bad.into()]);
+            let err = create_handler(State(state.clone()), crate::scope::OptCtx(None), Json(inp))
+                .await
+                .err()
+                .expect("must refuse");
+            assert!(matches!(err, AppError::BadRequest(_)), "{bad}: {err:?}");
+            assert!(!db::sessions::exists(&state.pool, "never-bot").await.unwrap());
+            assert!(own_grants(&state, "never-bot").await.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `session_connectors` has no FK, so a hard delete must drop the session's
+    /// own grants itself, and only those: the all-agents tier stays.
+    #[tokio::test]
+    async fn delete_drops_own_connector_grants_but_not_the_all_agents_tier() {
+        let (state, dir) = test_state().await;
+        seed_connector(&state, "conn-a").await;
+        let mut inp = input("doomed-bot");
+        inp.runtime = Some("native".into());
+        create(&state, inp).await.expect("create");
+        db::connectors::grant(&state.pool, "doomed-bot", "conn-a", None, true).await.unwrap();
+        db::connectors::grant(&state.pool, db::connectors::ALL_AGENTS, "conn-a", None, true)
+            .await
+            .unwrap();
+        db::connectors::grant(&state.pool, "other-bot", "conn-a", None, true).await.unwrap();
+
+        delete(&state, "doomed-bot").await.expect("delete");
+        assert!(own_grants(&state, "doomed-bot").await.is_empty());
+        assert_eq!(own_grants(&state, db::connectors::ALL_AGENTS).await, vec!["conn-a"]);
+        assert_eq!(own_grants(&state, "other-bot").await, vec!["conn-a"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

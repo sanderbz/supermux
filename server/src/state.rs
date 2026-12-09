@@ -577,12 +577,12 @@ pub struct AppState {
     /// empty on `Stop`/`SessionEnd` and dropped on session delete/rename.
     pub session_activity: Arc<DashMap<String, SessionActivity>>,
     /// Per-session LIFECYCLE-forced status override. A `SessionEnd`
-    /// hook forces `Stopped`; the detector loop reads this each tick and
-    /// `force`s it into its classifier (then clears it), so the lifecycle signal
-    /// — which the capture classifier cannot infer — sticks instead of being
-    /// re-derived to `active` on the next tick. `SessionStart` clears any pending
-    /// override so the detector re-evaluates freely.
-    pub forced_status: Arc<DashMap<String, Status>>,
+    /// hook forces `Stopped`; the detector loop holds it for a bounded window
+    /// while the agent exits (see [`Self::held_forced_status`]), so the lifecycle
+    /// signal — which the capture classifier cannot infer — sticks instead of
+    /// being re-derived to `active`. `SessionStart` clears any pending override so
+    /// the detector re-evaluates freely. The instant is when it was forced.
+    pub forced_status: Arc<DashMap<String, (Status, Instant)>>,
     /// Per-session PER-LAUNCH "force Agent Teams ON" flag ("Start a team").
     /// The global `experimental.agent_teams` pref is the app-wide gate; this is
     /// a NARROWER, explicit per-session opt-in set by the `POST /api/teams/start`
@@ -612,6 +612,10 @@ pub struct AppState {
     /// Settings → Notifications — the diagnostic surface that answers "why
     /// didn't my phone ring?" without a log grep. Cheap `Arc` clone.
     pub push_attempts: Arc<crate::push::AttemptLog>,
+    /// Native iOS push (APNs): config, signing key, cached provider token and
+    /// the HTTP/2 client. Unconfigured (no key) is a normal state: devices can
+    /// still register, nothing is sent. Cheap `Arc` clone.
+    pub apns: Arc<crate::apns::Apns>,
     /// Per-session pending push debounce timers. On each notify-worthy
     /// status transition, `maybe_push_on_transition` cancels the prior handle
     /// for the session and starts a fresh one — the trailing-edge "wait for
@@ -666,6 +670,12 @@ pub struct AppState {
     /// rename (via [`rename_session`](Self::rename_session)) exactly like every
     /// other per-session map here.
     pub session_runtimes: Arc<DashMap<String, Arc<dyn SessionRuntime>>>,
+    /// Hosts whose last connect failed, with the instant until which
+    /// [`session_transport`](Self::session_transport) answers from this entry
+    /// instead of retrying, so every caller for a session on a down host fails
+    /// fast instead of each waiting out the SSH warm-up. Cleared by a
+    /// successful connect and by the host's manual Check.
+    pub host_down_until: Arc<DashMap<i64, std::time::Instant>>,
     /// Per-session CHAT rings (fase A2 data plane). Keyed by session name; the
     /// ring + monotonic `seq` + snapshot-and-subscribe that give the chat WS its
     /// no-gap/no-overlap seed→live boundary (see
@@ -704,6 +714,13 @@ pub struct AppState {
     /// tap fires per turn, event-driven, and says nothing about whether the
     /// agent is working.
     pub statuslines: Arc<DashMap<String, crate::sessions::chat::statusline::Statusline>>,
+    /// Per-session model the MAIN agent is on, as its own transcript last said
+    /// it (`chat::parser::model_signal`): the fallback for
+    /// `SessionView.live_model` on a host without the statusline tap. Fed by
+    /// the chat tailer from lines it already drains, so it costs no read of
+    /// its own; known while a chat view holds the tailer (where the chip is).
+    /// In-memory only, like `statuslines`.
+    pub transcript_models: Arc<DashMap<String, crate::sessions::LiveModel>>,
     /// In-UI update mechanism (v0.3.0): cached latest GitHub release + the
     /// per-job broadcast registry the SSE progress endpoint subscribes to.
     /// Cheap `Arc` clone; created once in `new()` so every handler shares the
@@ -805,6 +822,9 @@ impl AppState {
         // before `config` is moved into the Arc. Non-fatal on failure (push then
         // stays disabled; the rest of the server still boots).
         let vapid = crate::push::init_vapid(&config.data_dir, config.push_sub.as_deref());
+        // Native iOS push. Reads its own top-level `apns_*` keys from
+        // config.toml (+ env); a missing key leaves it unconfigured, never fatal.
+        let apns = crate::apns::Apns::init(&config.data_dir);
         // SSH ControlMaster pool. Cheap to build (an empty DashMap + a
         // mkdir of `<data_dir>/ssh-control`); the actual ssh work happens
         // lazily when `transport_for` is first called for a host.
@@ -833,6 +853,7 @@ impl AppState {
             server_start_ms: chrono::Utc::now().timestamp_millis(),
             vapid,
             push_attempts: Arc::new(crate::push::AttemptLog::default()),
+            apns,
             pending_pushes: Arc::new(DashMap::new()),
             session_locks: Arc::new(DashMap::new()),
             send_dedup: Arc::new(crate::sessions::send_dedup::SendDedup::default()),
@@ -860,9 +881,11 @@ impl AppState {
             force_agent_teams: Arc::new(DashMap::new()),
             pending_edits: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_runtimes: Arc::new(DashMap::new()),
+            host_down_until: Arc::new(DashMap::new()),
             chat_stores: Arc::new(DashMap::new()),
             groupchat_channels: Arc::new(DashMap::new()),
             statuslines: Arc::new(DashMap::new()),
+            transcript_models: Arc::new(DashMap::new()),
             host_pool,
             updates: crate::updates::UpdatesState::new(),
             // Cheap: a config struct. No process, no I/O — see the field docs.
@@ -1072,13 +1095,9 @@ impl AppState {
     /// column (migration 0024) and cached in [`session_runtimes`](Self::session_runtimes).
     ///
     /// This is the ONE replacement for the historical `Tmux::new(name)` at every
-    /// session-scoped call site. For `runtime = 'tmux'` (the entire pre-existing
-    /// fleet, by column DEFAULT) it hands back a [`TmuxRuntime`] built LOCALLY —
-    /// deliberately identical to what `Tmux::new(name)` produced, so no swapped
-    /// call site changes meaning, including for a `host_id`-bearing row whose
-    /// pre-seam call was also local. The WS attach path, which resolved an SSH
-    /// transport for itself before the seam, keeps doing so through
-    /// [`runtime_for_attach`](Self::runtime_for_attach).
+    /// session-scoped call site. A tmux session with a `host_id` runs over that
+    /// host's SSH transport, resolved by [`session_transport`](Self::session_transport)
+    /// (the same resolver the WS attach uses).
     ///
     /// An UNKNOWN session name is not an error: it resolves to tmux, matching
     /// `Tmux::new` on a name with no row (the call then fails naturally with
@@ -1093,11 +1112,62 @@ impl AppState {
             .await
             .unwrap_or(None)
             .unwrap_or_else(|| runtime::RUNTIME_TMUX.to_string());
-        let rt = self.build_runtime(name, &kind, None, None)?;
+        // Native sessions are local by definition, so only tmux rows look the host up.
+        let transport = if kind == runtime::RUNTIME_NATIVE {
+            None
+        } else {
+            self.session_transport(name).await?
+        };
+        let rt = self.build_runtime(name, &kind, transport, None)?;
         // `insert` (not `entry`) — a concurrent resolver for the same name built
         // an equivalent handle, so last-writer-wins is correct and lock-free.
         self.session_runtimes.insert(name.to_string(), rt.clone());
         Ok(rt)
+    }
+
+    /// How long a host whose connect just failed is not retried by
+    /// [`session_transport`](Self::session_transport).
+    pub const HOST_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// The transport `name`'s terminal runs over: `Ok(None)` is this machine,
+    /// `Ok(Some)` the session's host. The ONE resolver behind
+    /// [`runtime_for`](Self::runtime_for) and the WS attach, so the two can never
+    /// disagree about where a session lives.
+    ///
+    /// - **A host that cannot be reached is an error, never a local fallback.**
+    ///   After a failed connect the host is answered from
+    ///   [`host_down_until`](Self::host_down_until) for [`Self::HOST_RETRY_AFTER`],
+    ///   so callers fail fast instead of each waiting out the SSH warm-up.
+    /// - **Sessions created before remote spawn worked** have a `host_id` but a
+    ///   pane on THIS machine (#240). While that local pane is alive it is served
+    ///   locally, so an upgrade never strands a running session; its next start
+    ///   goes to the host.
+    pub async fn session_transport(&self, name: &str) -> anyhow::Result<Option<Arc<Transport>>> {
+        let Some(host_id) = crate::db::sessions::host_id(&self.pool, name).await? else {
+            return Ok(None);
+        };
+        if crate::sessions::tmux::Tmux::new(name).exists().await.unwrap_or(false) {
+            return Ok(None);
+        }
+        if let Some(until) = self.host_down_until.get(&host_id).map(|u| *u) {
+            if std::time::Instant::now() < until {
+                anyhow::bail!(
+                    "session '{name}': host {host_id} is unreachable (retrying after {}s)",
+                    until.saturating_duration_since(std::time::Instant::now()).as_secs()
+                );
+            }
+        }
+        match self.host_pool.transport_for(host_id).await {
+            Ok(t) => {
+                self.host_down_until.remove(&host_id);
+                Ok(Some(t))
+            }
+            Err(e) => {
+                self.host_down_until
+                    .insert(host_id, std::time::Instant::now() + Self::HOST_RETRY_AFTER);
+                Err(e.context(format!("session '{name}': host {host_id}")))
+            }
+        }
     }
 
     /// The runtime for a WS ATTACH, honouring the two things that attach path
@@ -1163,6 +1233,12 @@ impl AppState {
         self.session_runtimes.remove(name);
     }
 
+    /// Drop EVERY cached runtime handle (a host was deleted: handles built over
+    /// its transport must not outlive it). Handles are rebuilt lazily.
+    pub fn runtime_invalidate_all(&self) {
+        self.session_runtimes.clear();
+    }
+
     /// The per-session chat ring (get-or-create). Called by the chat tailer on
     /// spawn and by the chat WS on attach — the two ends that must rendezvous
     /// on ONE store for the no-gap proof to mean anything.
@@ -1218,6 +1294,22 @@ impl AppState {
         name: &str,
     ) -> Option<crate::sessions::chat::statusline::Statusline> {
         self.statuslines.get(name).map(|s| s.clone())
+    }
+
+    /// Record the model `name`'s transcript last named for its main agent.
+    /// Returns whether it changed (the caller broadcasts only then).
+    pub fn set_transcript_model(&self, name: &str, next: crate::sessions::LiveModel) -> bool {
+        let changed = self.transcript_models.get(name).map(|p| *p != next).unwrap_or(true);
+        if changed {
+            self.transcript_models.insert(name.to_string(), next);
+        }
+        changed
+    }
+
+    /// The transcript's last word on `name`'s main model, if the tailer has
+    /// seen one.
+    pub fn transcript_model(&self, name: &str) -> Option<crate::sessions::LiveModel> {
+        self.transcript_models.get(name).map(|m| m.clone())
     }
 
     /// Get (creating on first use) the per-session [`PtyStream`] and ensure its
@@ -1900,18 +1992,29 @@ impl AppState {
     }
 
     /// Force `name`'s status via the lifecycle override: the detector
-    /// loop reads + applies this on its next tick (then clears it), so a
+    /// loop holds it (see [`Self::held_forced_status`]), so a
     /// `SessionEnd`-driven `Stopped` sticks instead of being re-derived. Wakes
     /// the loop so the change surfaces within ~1s, not at the next tier edge.
     pub fn set_forced_status(&self, name: &str, status: Status) {
-        self.forced_status.insert(name.to_string(), status);
+        self.forced_status.insert(name.to_string(), (status, Instant::now()));
         self.wake_detector(name);
     }
 
-    /// Take (consume) any pending lifecycle-forced status for `name`. Called by
-    /// the detector loop each tick; `None` when nothing is pending.
+    /// The forced status for `name` while it is younger than `hold`. An older one
+    /// is dropped and reads `None`, so the detector decides again. Called by the
+    /// detector loop each tick; `None` when nothing is pending.
+    pub fn held_forced_status(&self, name: &str, hold: Duration) -> Option<Status> {
+        let (status, at) = *self.forced_status.get(name)?;
+        if at.elapsed() < hold {
+            return Some(status);
+        }
+        self.forced_status.remove(name);
+        None
+    }
+
+    /// Take (consume) any pending lifecycle-forced status for `name`.
     pub fn take_forced_status(&self, name: &str) -> Option<Status> {
-        self.forced_status.remove(name).map(|(_, s)| s)
+        self.forced_status.remove(name).map(|(_, (s, _))| s)
     }
 
     /// Clear any pending lifecycle-forced status (e.g. on `SessionStart`, so a
@@ -2073,6 +2176,7 @@ impl AppState {
         // Same reasoning for the statusline snapshot: it is this name's model /
         // cost / context state and must not survive the row.
         self.statuslines.remove(name);
+        self.transcript_models.remove(name);
         // The native module memoizes its own session handles (one holder
         // connection + one grid per name), so dropping only OUR cache entry
         // would leak that. A no-op for a tmux session.
@@ -2198,6 +2302,9 @@ impl AppState {
         // cost — a rename must not blank the tile's line until the next turn.
         if let Some((_, v)) = self.statuslines.remove(old) {
             self.statuslines.insert(new.to_string(), v);
+        }
+        if let Some((_, v)) = self.transcript_models.remove(old) {
+            self.transcript_models.insert(new.to_string(), v);
         }
         // The runtime handle is NAME-BOUND (a `TmuxRuntime` owns the bare name
         // it builds `supermux-<name>` from), so it can NOT be carried across a

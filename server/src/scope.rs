@@ -205,7 +205,7 @@ pub fn member_may_reach(method: &Method, path: &str) -> bool {
     // `authorize_connector_target`; the definition CRUD / `.mcpb` import is
     // `require_admin` INSIDE (404s a member), so the router is member-reachable
     // while its admin bits are not.
-    if under(path, "/api/connectors") {
+    if under(path, "/api/connectors") || under(path, "/api/agent-skills") {
         return true;
     }
     // Company-jailed file browser (`company_jail` confines every resolve). The
@@ -233,6 +233,12 @@ pub fn member_may_reach(method: &Method, path: &str) -> bool {
     // SSE — the per-subscriber stream drops every non-own-company (and unstamped)
     // frame.
     if path == "/api/events" {
+        return true;
+    }
+    // The capabilities probe: build identity, capability strings and limits —
+    // nothing company-specific, and every client needs it before it can tell
+    // which features this server has. GET only, exact path.
+    if *method == Method::GET && path == "/api/capabilities" {
         return true;
     }
     // Delegate WITHIN the member's company (`delegate` refuses a spoofed/foreign
@@ -478,6 +484,9 @@ mod tests {
 
         // ── ALLOWED (company-safe, each self-scoping) ──
         assert!(member_may_reach(&get, "/api/sessions"));
+        assert!(member_may_reach(&get, "/api/capabilities"));
+        assert!(!member_may_reach(&post, "/api/capabilities"));
+        assert!(!member_may_reach(&get, "/api/capabilities/x"));
         assert!(member_may_reach(&get, "/api/sessions/archived"));
         assert!(member_may_reach(&post, "/api/sessions"));
         assert!(member_may_reach(&post, "/api/sessions/bot/send"));

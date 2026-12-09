@@ -98,6 +98,10 @@ pub fn router(state: AppState) -> Router {
         // code and stashes the tokens in RAM only — the authenticated
         // `/oauth/complete` is what seals + grants. Uniform 302 on every failure.
         .merge(crate::connectors::oauth_code::public_router_for(state.clone()))
+        // The brokered-OAuth `headersHelper` endpoint (`/api/hook/mcp-token`): a
+        // running bot's MCP client asks for the CURRENT token. NO bearer layer;
+        // per-session `X-Supermux-Hook-Token` + the session's own grant.
+        .merge(crate::connectors::oauth_code::hook_router_for(state.clone()))
         // Embedded SPA — PUBLIC, no bearer layer. Merged
         // LAST: it owns `GET /` and a catch-all `.fallback` that serves hashed
         // assets or the SPA shell (with `window._SUPERMUX_AUTH_TOKEN` injected). The
@@ -212,6 +216,7 @@ fn protected_router(state: AppState) -> Router {
         .merge(crate::asks::router_for(state.clone()))
         .merge(teams::router_for(state.clone())) // GET /api/teams + settings
         .merge(agents::router_for(state.clone()))
+        .merge(agents::library::router(state.clone()))
         // Claude tools registry + MCP CRUD — P3d owner/admin-only. The MCP
         // mutators write GLOBAL config (`~/.claude.json` `mcpServers`) that Claude
         // loads into EVERY subsequently-spawned agent across ALL companies, so an
@@ -271,6 +276,10 @@ fn protected_router(state: AppState) -> Router {
         .merge(updates::router_for(state.clone()).route_layer(from_fn(require_admin_mw)))
         // Restart this Mac or supermux-server from the app — owner/admin only.
         .merge(crate::host_power::router_for(state.clone()).route_layer(from_fn(require_admin_mw)))
+        // `GET /api/capabilities` — build identity + feature list + limits. Owner
+        // AND members (it is on the member allowlist): a client gates features on
+        // it before it knows which role it has. No I/O, nothing company-specific.
+        .merge(crate::capabilities::router_for(state.clone()))
         // ── P3d DENY-BY-DEFAULT MEMBER BACKSTOP ──
         // The class fix: a route-layer over EVERY merged protected route, INNER to
         // the `auth_context_middleware` below (so `AuthContext` is already stamped
