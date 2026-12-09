@@ -1,7 +1,7 @@
 <task-notification>
 <task-id>b6z20bcv8</task-id>
 <tool-use-id>toolu_015xWuGEfBCTRe9LHt8H7LpS</tool-use-id>
-<output-file>/private/tmp/claude-1000/-Users-operator-projects-supermux-ios/65b7a556-c9d0-4162-b709-b2c517a65b0a/tasks/b6z20bcv8.output</output-file>
+<output-file>/private/tmp/claude-1000/-Users-operator-projects-app/65b7a556-c9d0-4162-b709-b2c517a65b0a/tasks/b6z20bcv8.output</output-file>
 <status>completed</status>
 <summary>Monitor "UI test rerun result" stream ended</summary>
 <event>exit=65

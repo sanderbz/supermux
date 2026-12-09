@@ -1,7 +1,7 @@
 <task-notification>
 <task-id>ae3109a4ae1dddaa2</task-id>
 <tool-use-id>toolu_017cSo4JismkqzASUVDwZ2ZS</tool-use-id>
-<output-file>/private/tmp/claude-1000/-Users-operator-projects-supermux-ios/65b7a556-c9d0-4162-b709-b2c517a65b0a/tasks/ae3109a4ae1dddaa2.output</output-file>
+<output-file>/private/tmp/claude-1000/-Users-operator-projects-app/65b7a556-c9d0-4162-b709-b2c517a65b0a/tasks/ae3109a4ae1dddaa2.output</output-file>
 <status>completed</status>
 <summary>Agent "Scaffold iOS app shell" is waiting on its own background work</summary>
 <note>This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.</note>

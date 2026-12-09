@@ -86,7 +86,7 @@ describe('parseTaskNotifications over the real envelopes', () => {
     const n = one('agent-result-2')
     expect(n.title).toBe('M1 roster and bot lifecycle')
     expect(detail(n, 'Worktree')).toBe(
-      '/Users/operator/projects/supermux-ios/.claude/worktrees/agent-a09871f84c71f2c71',
+      '/Users/operator/projects/app/.claude/worktrees/agent-a09871f84c71f2c71',
     )
     expect(detail(n, 'Branch')).toBe('worktree-agent-a09871f84c71f2c71')
   })
