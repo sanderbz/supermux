@@ -597,10 +597,9 @@ function str(body: unknown, key: string): string | undefined {
  * One allowlisted system entry → the centred line it becomes, or `null` for
  * the subtypes that stay dropped.
  *
- * The copy states the CONSEQUENCE, not the subtype: "earlier turns are
- * summarised" is why the history above a compaction seam looks amputated, and
- * naming both models is the whole content of a fallback notice — a warning that
- * says "model_refusal_fallback" tells the reader nothing they can act on.
+ * The copy states the CONSEQUENCE, not the subtype: naming both models is the
+ * whole content of a fallback notice, and a warning that says
+ * "model_refusal_fallback" tells the reader nothing they can act on.
  */
 function systemRow(w: WireEntry): { text: string; badge: string; detail?: string } | null {
   if (w.kind === 'compact_boundary') {
@@ -610,7 +609,8 @@ function systemRow(w: WireEntry): { text: string; badge: string; detail?: string
     // and the size of the drop is the only thing that explains why the model
     // forgot something specific. All three fields are optional on the wire
     // (`parser.rs` reads them defensively), so each clause appears only when the
-    // payload actually carried it.
+    // payload actually carried it. The SUMMARY Claude Code writes after the seam
+    // (`parser.rs` labels it `compact_summary`) is machine text and stays hidden.
     const trigger = str(w.body, 'trigger')
     const pre = num(w.body, 'pre_tokens')
     const post = num(w.body, 'post_tokens')
@@ -623,7 +623,8 @@ function systemRow(w: WireEntry): { text: string; badge: string; detail?: string
   }
   switch (w.label) {
     case 'turn_started':
-    case 'turn_complete': return null
+    case 'turn_complete':
+    case 'compact_summary': return null
     case 'turn_aborted': return { text: str(w.body, 'content') ?? 'Turn interrupted.', badge: 'harness' }
     case 'model_refusal_fallback':
     case 'model_fallback':
@@ -1031,10 +1032,11 @@ export function toChatEntries(
     // ── THE SYSTEM ROWS THAT CARRY A FACT ───────────────────────────────────
     // A NARROW allowlist, not an open door. `toChatEntries` dropped every
     // system entry, which made a silent model swap, a retry storm and a
-    // compaction seam all render as literally nothing — the turn looked
+    // compaction seam all render as literally nothing, so the turn looked
     // finished. Everything still absent from this switch (stop_hook_summary,
-    // turn_duration, local_command, scheduled_task_fire) stays dropped: those
-    // are genuinely chrome, and the census counts 4257 of the first alone.
+    // turn_duration, local_command, scheduled_task_fire, the compaction
+    // summary) stays dropped: those are chrome, and the census counts 4257 of
+    // the first alone.
     if (w.kind === 'system' || w.kind === 'compact_boundary') {
       // A RETRACTION outranks whatever else the line was. It is read before
       // `systemRow` because the subtype that carries it is not fixed (see

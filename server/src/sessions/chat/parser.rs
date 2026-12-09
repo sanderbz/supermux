@@ -103,7 +103,7 @@ pub fn parse_line_with(dialect: Dialect, line: &str, offset: u64) -> ParsedLine 
         return ParsedLine::Skip;
     }
     if line.len() > MAX_LINE_BYTES {
-        return ParsedLine::Entry(vec![oversize_entry(line, offset)]);
+        return ParsedLine::Entry(vec![oversize_entry(line, offset, false)]);
     }
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -193,6 +193,11 @@ pub fn parse_scan_with<R: BufRead>(
             let mut consumed = n as u64;
             let mut terminated = false;
             let mut skip: Vec<u8> = Vec::new();
+            // CC writes `isCompactSummary` AFTER the content, so on an oversize
+            // line it sits in the discarded tail. Scan it there, carrying a few
+            // bytes so a flag split across two chunks is still seen.
+            let mut compact = false;
+            let mut carry: Vec<u8> = buf[buf.len().saturating_sub(COMPACT_FLAG.len())..].to_vec();
             loop {
                 skip.clear();
                 let m = (&mut reader)
@@ -203,6 +208,11 @@ pub fn parse_scan_with<R: BufRead>(
                     break;
                 }
                 consumed += m as u64;
+                if !compact {
+                    carry.extend_from_slice(&skip);
+                    compact = contains_bytes(&carry, COMPACT_FLAG.as_bytes());
+                    carry.drain(..carry.len().saturating_sub(COMPACT_FLAG.len()));
+                }
                 if skip.last() == Some(&b'\n') {
                     terminated = true;
                     break;
@@ -212,7 +222,7 @@ pub fn parse_scan_with<R: BufRead>(
                 break;
             }
             let prefix = String::from_utf8_lossy(&buf);
-            let stop = !sink(oversize_entry(&prefix, offset));
+            let stop = !sink(oversize_entry(&prefix, offset, compact));
             offset += consumed;
             if stop {
                 break;
@@ -550,6 +560,19 @@ fn user_block(line: &Map<String, Value>, base: &Header, i: usize, b: &Value) -> 
     match ty {
         "text" => {
             let text = b.get("text").and_then(Value::as_str).unwrap_or("");
+            // THE COMPACTION SUMMARY. Right after a `compact_boundary` Claude
+            // Code writes the whole summary of the dropped turns as a user line
+            // flagged `isCompactSummary`. Nobody typed it, so it is never a
+            // prompt: as one it drew a page-long bubble in the user's mouth and
+            // became the tile's last-prompt preview. The renderer drops it.
+            if bool_at(line, &["isCompactSummary"]) == Some(true) {
+                return base.entry_at(
+                    i,
+                    Kind::System,
+                    serde_json::json!({ "content": text, "level": "info" }),
+                    Some("compact_summary"),
+                );
+            }
             // THE GRACE WINDOW (`limit.grace_window`). Between "approaching" and
             // "blocked" the server sets `anthropic-ratelimit-unified-grace-status`
             // and Claude Code INJECTS a wrap-up instruction into the model's
@@ -1093,9 +1116,30 @@ fn agent_error_body(
 /// The scan is a heuristic by construction — we are deliberately not running a
 /// JSON parser over a 950 KB line — so the uuid may be missing (synthesised)
 /// and the kind is the coarse top-level one. `fetch-full` streams the real line.
-fn oversize_entry(line: &str, offset: u64) -> ChatEntry {
+fn oversize_entry(line: &str, offset: u64, compact_in_tail: bool) -> ChatEntry {
     let ty = scan_top_level_type(line).unwrap_or("");
     let uuid = scan_field(line, "uuid").unwrap_or_else(|| format!("@{offset}"));
+
+    // A compaction summary too big to parse must still not come back as a
+    // prompt with an empty body: same verdict as the parsed path.
+    if ty == "user" && (compact_in_tail || line.contains(COMPACT_FLAG)) {
+        return ChatEntry {
+            uuid,
+            kind: Kind::System,
+            ts_ms: parse_ts_ms(scan_field(line, "timestamp").as_deref()),
+            offset,
+            session_id: scan_field(line, "session_id").or_else(|| scan_field(line, "sessionId")),
+            tool_use_id: None,
+            label: Some("compact_summary".to_string()),
+            ok: None,
+            is_sidechain: line.contains("\"isSidechain\":true"),
+            agent_id: scan_field(line, "agentId"),
+            is_meta: line.contains("\"isMeta\":true"),
+            oversize: true,
+            body: Value::Null,
+            model: None,
+        };
+    }
 
     // A blocked/failed assistant record must stay blocked even when oversized.
     // The reduction below would otherwise collapse an `isApiErrorMessage` /
@@ -1212,6 +1256,13 @@ fn kind_for_top_level(ty: &str) -> Kind {
         "mode" | "permission-mode" => Kind::Mode,
         _ => Kind::Unknown,
     }
+}
+
+/// The raw-bytes form of the `isCompactSummary` flag, for lines too big to parse.
+const COMPACT_FLAG: &str = "\"isCompactSummary\":true";
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// First `"type":"…"` whose value is a known top-level type, else the first one.
@@ -1541,6 +1592,54 @@ mod tests {
     }
 
     #[test]
+    fn compact_summary_is_a_system_entry_never_a_prompt() {
+        // Shape as CC 2.1.310 writes it: string content, no `promptSource`.
+        let l = r#"{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation."},"isVisibleInTranscriptOnly":true,"isCompactSummary":true,"uuid":"cs1","timestamp":"2026-01-01T00:00:00Z","sessionId":"s1"}"#;
+        let ParsedLine::Entry(e) = parse_line(l, 2048) else {
+            panic!()
+        };
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].kind, Kind::System);
+        assert_eq!(e[0].label.as_deref(), Some("compact_summary"));
+        assert_eq!(e[0].offset, 2048, "the cursor still moves past the summary");
+        assert!(e[0].body["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("This session is being continued"));
+
+        // Block-list content is caught the same way.
+        let l = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"This session is being continued"}]},"isCompactSummary":true,"uuid":"cs2","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let ParsedLine::Entry(e) = parse_line(l, 0) else {
+            panic!()
+        };
+        assert_eq!(e[0].kind, Kind::System);
+        assert_eq!(e[0].label.as_deref(), Some("compact_summary"));
+    }
+
+    #[test]
+    fn the_same_text_without_the_flag_is_still_a_prompt() {
+        // Pasting a summary by hand is a real prompt: only the flag decides.
+        let l = r#"{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation"},"isCompactSummary":false,"uuid":"cs3","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let ParsedLine::Entry(e) = parse_line(l, 0) else {
+            panic!()
+        };
+        assert_eq!(e[0].kind, Kind::Prompt);
+    }
+
+    #[test]
+    fn a_boundary_then_its_summary_keeps_the_cursor_moving() {
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","uuid":"c1","timestamp":"2026-01-01T00:00:00Z","compactMetadata":{"trigger":"auto"}}"#;
+        let summary = r#"{"type":"user","message":{"role":"user","content":"This session is being continued"},"isCompactSummary":true,"uuid":"cs1","timestamp":"2026-01-01T00:00:01Z"}"#;
+        let prompt = r#"{"type":"user","message":{"role":"user","content":"next"},"uuid":"u1","timestamp":"2026-01-01T00:00:02Z"}"#;
+        let raw = format!("{boundary}\n{summary}\n{prompt}\n");
+        let (e, end) = parse_stream(std::io::Cursor::new(raw.as_bytes()), 0);
+        assert_eq!(end, raw.len() as u64);
+        let kinds: Vec<Kind> = e.iter().map(|x| x.kind).collect();
+        assert_eq!(kinds, vec![Kind::CompactBoundary, Kind::System, Kind::Prompt]);
+        assert_eq!(e[1].offset, (boundary.len() + 1) as u64);
+    }
+
+    #[test]
     fn oversize_line_is_refused_without_allocating_it_as_an_entry() {
         // a0: real lines up to 950 KB (482 KB image, 104 KB tool_result).
         let huge = format!(
@@ -1557,6 +1656,39 @@ mod tests {
             }
             other => panic!("oversize line must still produce a placeholder entry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_oversized_compact_summary_is_still_not_a_prompt() {
+        // The flag comes AFTER the content, as CC writes it, so the streaming
+        // path only sees it in the discarded tail of the line.
+        let huge = format!(
+            r#"{{"type":"user","uuid":"big-cs","timestamp":"2026-01-01T00:00:00Z","message":{{"role":"user","content":"This session is being continued {}"}},"isVisibleInTranscriptOnly":true,"isCompactSummary":true}}"#,
+            "x".repeat(MAX_LINE_BYTES)
+        );
+        let ParsedLine::Entry(e) = parse_line(&huge, 0) else {
+            panic!("oversize line must still produce a placeholder entry")
+        };
+        assert_eq!(e[0].kind, Kind::System);
+        assert_eq!(e[0].label.as_deref(), Some("compact_summary"));
+        assert!(e[0].oversize);
+
+        let prompt = r#"{"type":"user","message":{"role":"user","content":"next"},"uuid":"u1","timestamp":"2026-01-01T00:00:02Z"}"#;
+        let raw = format!("{huge}\n{prompt}\n");
+        let (e, end) = parse_stream(std::io::Cursor::new(raw.as_bytes()), 0);
+        assert_eq!(end, raw.len() as u64, "the cursor still moves past it");
+        assert_eq!(e.len(), 2);
+        assert!(e[0].oversize);
+        assert_eq!(e[0].kind, Kind::System, "streamed: flag found in the tail");
+        assert_eq!(e[0].label.as_deref(), Some("compact_summary"));
+        assert_eq!(e[0].uuid, "big-cs");
+        assert_eq!(e[1].kind, Kind::Prompt);
+
+        // Without the flag an oversize user line keeps the old coarse kind.
+        let plain = huge.replace(r#","isCompactSummary":true"#, "");
+        let raw = format!("{plain}\n");
+        let (e, _) = parse_stream(std::io::Cursor::new(raw.as_bytes()), 0);
+        assert_eq!(e[0].kind, Kind::Prompt);
     }
 
     #[test]
