@@ -572,6 +572,18 @@ function bool(body: unknown, key: string): boolean {
   return field(body, key) === true
 }
 
+/** `999996` → `1.0M`, `16752` → `17k`. Two significant figures is all a "how
+ *  much history went away" clause can support, and an exact token count would
+ *  read as a precision the number does not have. */
+function tokenCount(n: number): string {
+  const k = Math.round(n / 1_000)
+  // The promotion is on the ROUNDED value, not on the raw one: 999,996 tokens
+  // is "1.0M", never "1000k".
+  if (k >= 1_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${k}k`
+  return String(n)
+}
+
 function str(body: unknown, key: string): string | undefined {
   const v = field(body, key)
   return typeof v === 'string' && v.trim() ? v.trim() : undefined
@@ -586,9 +598,25 @@ function str(body: unknown, key: string): string | undefined {
  * "model_refusal_fallback" tells the reader nothing they can act on.
  */
 function systemRow(w: WireEntry): { text: string; badge: string; detail?: string } | null {
-  // COMPACTION IS NOT A CHAT EVENT. The seam and the summary Claude Code writes
-  // after it (`parser.rs` labels it `compact_summary`) only clutter the view.
-  if (w.kind === 'compact_boundary') return null
+  if (w.kind === 'compact_boundary') {
+    // THE NUMBERS ARE THE POINT. "earlier turns are summarised" says the history
+    // above the seam is not what the model has any more; it does not say whether
+    // the user asked for that or the context filled up, nor how much went away —
+    // and the size of the drop is the only thing that explains why the model
+    // forgot something specific. All three fields are optional on the wire
+    // (`parser.rs` reads them defensively), so each clause appears only when the
+    // payload actually carried it. The SUMMARY Claude Code writes after the seam
+    // (`parser.rs` labels it `compact_summary`) is machine text and stays hidden.
+    const trigger = str(w.body, 'trigger')
+    const pre = num(w.body, 'pre_tokens')
+    const post = num(w.body, 'post_tokens')
+    const how = trigger === 'auto' ? ' automatically' : trigger === 'manual' ? ' on request' : ''
+    const size = pre && post ? ` · ${tokenCount(pre)} → ${tokenCount(post)} tokens` : ''
+    return {
+      text: `earlier turns are summarised${how}${size}`,
+      badge: 'compaction',
+    }
+  }
   switch (w.label) {
     case 'turn_started':
     case 'turn_complete':
@@ -972,11 +1000,12 @@ export function toChatEntries(
 
     // ── THE SYSTEM ROWS THAT CARRY A FACT ───────────────────────────────────
     // A NARROW allowlist, not an open door. `toChatEntries` dropped every
-    // system entry, which made a silent model swap and a retry storm render as
-    // literally nothing, so the turn looked finished. Everything still absent
-    // from this switch (stop_hook_summary, turn_duration, local_command,
-    // scheduled_task_fire) and the compaction seam and summary stay dropped:
-    // those are chrome, and the census counts 4257 of the first alone.
+    // system entry, which made a silent model swap, a retry storm and a
+    // compaction seam all render as literally nothing, so the turn looked
+    // finished. Everything still absent from this switch (stop_hook_summary,
+    // turn_duration, local_command, scheduled_task_fire, the compaction
+    // summary) stays dropped: those are chrome, and the census counts 4257 of
+    // the first alone.
     if (w.kind === 'system' || w.kind === 'compact_boundary') {
       // A RETRACTION outranks whatever else the line was. It is read before
       // `systemRow` because the subtype that carries it is not fixed (see

@@ -352,17 +352,30 @@ describe('the roster badge names the bucket without a chat store', () => {
   })
 })
 
-describe('compaction leaves no trace in the chat view', () => {
-  // The owner's call: the seam and the summary Claude Code writes after it have
-  // zero value in the chat and only clutter it.
-  test('the seam renders nothing, with or without its metadata', () => {
-    const seam = wireFrom(byName('a compaction seam'))
-    expect(toChatEntries([seam])).toHaveLength(0)
-    const bare = { ...seam, body: { content: 'Conversation compacted' } }
-    expect(toChatEntries([bare])).toHaveLength(0)
+describe('the compaction seam says how much history went away', () => {
+  // "Conversation compacted" answers "what happened" and nothing else. The
+  // payload has always carried `compactMetadata` (trigger, preTokens,
+  // postTokens); the size of the drop is the only thing that explains why the
+  // model forgot something specific.
+  test('the trigger and the token counts reach the row', () => {
+    const row = byName('a compaction seam')
+    const entries = toChatEntries([wireFrom(row)])
+    expect(entries).toHaveLength(1)
+    expect(entries[0].text).toBe('earlier turns are summarised automatically · 1.0M → 17k tokens')
+    expect(itemNode(buildTranscript(toDisplayList(entries), {}))?.speaker).toBe('system')
   })
 
-  test('the summary is never a bubble, and the prompt after it still is', () => {
+  test('a payload without the metadata still gets its row, minus the clauses', () => {
+    const bare = { ...wireFrom(byName('a compaction seam')), body: { content: 'Conversation compacted' } }
+    const entries = toChatEntries([bare])
+    expect(entries[0].text).toBe('earlier turns are summarised')
+  })
+})
+
+describe('the compaction summary never reaches the chat', () => {
+  // The summary Claude Code writes after the seam is machine text: it is not a
+  // prompt and not a bubble. The seam row stays; the prompt after it is normal.
+  test('seam row, no summary, then the next prompt', () => {
     const seam = wireFrom(byName('a compaction seam'), 1)
     const summary = wireFrom(byName('a compaction summary'), 2)
     expect(summary.kind).toBe('system')
@@ -375,9 +388,11 @@ describe('compaction leaves no trace in the chat view', () => {
       body: { text: 'carry on' },
     }
     const entries = toChatEntries([seam, summary, prompt])
-    expect(entries).toHaveLength(1)
-    expect(entries[0].uuid).toBe('after-compact')
-    expect(entries[0].text).toBe('carry on')
+    expect(entries).toHaveLength(2)
+    expect(entries.map((e) => e.text).sort()).toEqual(
+      ['carry on', 'earlier turns are summarised automatically · 1.0M → 17k tokens'].sort(),
+    )
+    expect(entries.find((e) => e.text === 'carry on')?.uuid).toBe('after-compact')
   })
 })
 
