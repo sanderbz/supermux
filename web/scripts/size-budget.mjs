@@ -1476,7 +1476,11 @@ const BUDGET_ENTRY_JS = 166 * KB
 // gate alone; main measured 499.92 KB in CI on 43beba74 (entry 163.57 KB, under
 // its own gate). Same policy as the combined-wave entries above: ceil(measured)
 // with the measurement attached.
-const BUDGET_APP_JS = 500 * KB
+// RATCHETED 500 -> 501 after #320 (@uiw/react-codemirror 4.25.10 -> 4.25.13)
+// landed on top of that wave: main measured 500.03 KB in CI on 4d5640c7 (the
+// PR passed alone before #206 and the wave merged). Same policy as above:
+// ceil(measured) with the measurement attached.
+const BUDGET_APP_JS = 501 * KB
 // RATCHETED 441 → 442 by "Keep me signed in" (the shared browser's per-tab// keep-alive). The branch parent measured 440.40 — 0.60 KB of headroom — and
 // this feature measures 441.41, so the +1.01 KB is attributed here rather than
 // guessed at. It lands in ONE lazy chunk and the hero path did not move:
