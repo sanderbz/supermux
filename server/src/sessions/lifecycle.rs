@@ -490,6 +490,12 @@ fn build_env(
     };
     env.insert("SUPERMUX_URL".to_string(), callback_url);
     env.insert("SUPERMUX_HOOK_TOKEN".to_string(), hook_token.to_string());
+    // Oh My Zsh asks "Would you like to update? [Y/n]" at shell start and reads
+    // ONE key: the first character of the launch line typed right after it
+    // (2026-12-10/11: the `.` of `. '<launch.sh>'`, so zsh ran the 0600 file
+    // and refused). No update check in a pane, so no question; `launch_line`'s
+    // leading space covers the shells that still ask.
+    env.insert("DISABLE_AUTO_UPDATE".to_string(), "true".to_string());
     // Gated, Claude-only opt-in for Agent Teams.
     if agent_teams && provider == "claude" {
         env.insert(
@@ -1936,7 +1942,19 @@ const MAX_TYPED_LAUNCH: usize = 900;
 /// typed stays far below `MAX_CANON`. A remote session keeps the full line: the
 /// file would not exist on the other host. Any write problem falls back to the
 /// full line, i.e. the old behaviour.
+///
+/// Every line starts with ONE SPACE. A shell that reads a single key before its
+/// line editor starts (Oh My Zsh's "Would you like to update? [Y/n]", which
+/// takes any key but y/Y/n/Enter as "skip") swallows the first character typed:
+/// that used to be the `.` of the source line, after which zsh tried to RUN the
+/// 0600 launch.sh ("permission denied"), or before 2026-11-23 the `s` of
+/// `source`. A swallowed space costs nothing, and a leading space is a no-op for
+/// zsh and bash (it only keeps the line out of history under HIST_IGNORE_SPACE).
 fn launch_line(data_dir: &Path, s: &Session, cmd: &str) -> String {
+    format!(" {}", launch_body(data_dir, s, cmd))
+}
+
+fn launch_body(data_dir: &Path, s: &Session, cmd: &str) -> String {
     if cmd.len() <= MAX_TYPED_LAUNCH || s.host_id.is_some() {
         return cmd.to_string();
     }
@@ -6425,6 +6443,12 @@ mod build_env_tests {
     /// `build_env`'s own injections must never overlap the scrub list, or the
     /// scrub would silently disarm a per-pane escape hatch.
     #[test]
+    fn panes_skip_the_oh_my_zsh_update_question() {
+        let env = build_env(&cfg(), "bot", "tok", "claude", false, None);
+        assert_eq!(env.get("DISABLE_AUTO_UPDATE").map(String::as_str), Some("true"));
+    }
+
+    #[test]
     fn the_scrub_list_and_the_injected_env_are_disjoint() {
         let env = build_env(&cfg(), "s", "tok", "claude", true, None);
         for key in AGENT_NESTING_ENV {
@@ -9649,13 +9673,13 @@ mod launch_ready_tests {
         let s = super::company_confinement_gate_tests::session("longbot", "/tmp", None);
 
         let short = "claude --resume 'abc'";
-        assert_eq!(launch_line(&data, &s, short), short, "a short line is typed as-is");
+        assert_eq!(launch_line(&data, &s, short), format!(" {short}"), "a short line is typed as-is, after one space");
         assert!(!data.exists(), "and writes nothing");
 
         let long = format!("export A=1; claude --append-system-prompt '{}'", "x".repeat(1200));
         let typed = launch_line(&data, &s, &long);
         let file = data.join("session-config").join("longbot").join("launch.sh");
-        assert_eq!(typed, format!(". '{}'", file.display()));
+        assert_eq!(typed, format!(" . '{}'", file.display()));
         assert!(typed.len() < 1024, "far below MAX_CANON: {}", typed.len());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{long}\n"));
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
@@ -9663,7 +9687,26 @@ mod launch_ready_tests {
 
         let mut remote = s.clone();
         remote.host_id = Some(7);
-        assert_eq!(launch_line(&data, &remote, &long), long, "a remote host has no such file");
+        assert_eq!(launch_line(&data, &remote, &long), format!(" {long}"), "a remote host has no such file");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The first typed character can be eaten by a one-key prompt at shell
+    /// start (Oh My Zsh's update question). Losing it must leave a line that
+    /// still sources launch.sh, and the eaten key must not be y/Y/n/Enter.
+    #[test]
+    fn a_lost_first_character_still_launches() {
+        let data = std::env::temp_dir().join(format!("supermux-launch-{}", uuid::Uuid::new_v4()));
+        let s = super::company_confinement_gate_tests::session("longbot", "/tmp", None);
+        let long = format!("export A=1; claude --append-system-prompt '{}'", "x".repeat(1200));
+        for cmd in ["claude --resume 'abc'".to_string(), long] {
+            let typed = launch_line(&data, &s, &cmd);
+            let first = typed.chars().next().unwrap();
+            assert_eq!(first, ' ', "the sacrificial first key: {typed}");
+            assert!(!matches!(first, 'y' | 'Y' | 'n' | 'N' | '\n' | '\r'), "an answer to [Y/n]");
+            let rest = &typed[1..];
+            assert!(rest == cmd || rest.starts_with(". '"), "what is left still launches: {rest}");
+        }
         let _ = std::fs::remove_dir_all(&data);
     }
 }
