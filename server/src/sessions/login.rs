@@ -757,7 +757,12 @@ pub fn freeze(name: &str, reason: &'static str) {
 /// that only existed for flows started through the API would leave exactly those
 /// sessions exposed to the heal that kills their verifier.
 pub fn observe(name: &str, capture: &str) {
-    if read_login(capture).is_some() {
+    // An account-switch screen (account dialog, copy confirmation, limit menu)
+    // freezes like a login and STAYS frozen while it is drawn: the login lens
+    // alone matched it only intermittently, so the freeze flapped and a write in
+    // a released moment typed into the dialog (strato/Reisposter, 2026-12-12).
+    let account_switch = super::account_switch::read_screen(capture).is_some();
+    if read_login(capture).is_some() || account_switch {
         match FROZEN.get_mut(name) {
             Some(mut f) => {
                 f.at = Instant::now();
@@ -768,7 +773,7 @@ pub fn observe(name: &str, capture: &str) {
                     name.to_string(),
                     Freeze {
                         at: Instant::now(),
-                        reason: "login on screen",
+                        reason: if account_switch { ACCOUNT_SWITCH_REASON } else { "login on screen" },
                         screen_driven: true,
                         clean: 0,
                     },
@@ -819,8 +824,16 @@ pub fn freeze_reason(name: &str) -> Option<&'static str> {
     FROZEN.get(name).map(|f| f.reason)
 }
 
+/// The freeze reason for an account-switch screen.
+pub const ACCOUNT_SWITCH_REASON: &str = "account-switch screen on screen";
+
 /// The refusal an automatic writer gets while a login is in flight.
 pub fn frozen_error(name: &str) -> crate::error::AppError {
+    if freeze_reason(name) == Some(ACCOUNT_SWITCH_REASON) {
+        return crate::error::AppError::Conflict(format!(
+            "session '{name}' shows an account-switch screen: waiting for account-switch-followup; nothing was typed"
+        ));
+    }
     crate::error::AppError::Conflict(format!(
         "session '{name}' is signing in — writes are frozen until the login finishes \
          (restarting or typing into it now would invalidate the login code)"
@@ -1094,4 +1107,25 @@ https://claude.com/cai/oauth/authorize?code=true&state=qdmN08Ic1LHPEqrasmcGdxuuU
         unfreeze("idem");
         assert!(!is_frozen("idem"));
     }
+
+    /// An account-switch screen freezes like a login and stays frozen for as
+    /// long as it is drawn; only screens without it release (after the usual
+    /// clean ticks). The refusal names the follow-up route.
+    #[test]
+    fn an_account_switch_screen_freezes_steadily() {
+        let name = "acct-freeze-probe";
+        unfreeze(name);
+        let dialog = "────\n  This session belongs to another account\n  Started as    another account\n  Logged in as  operator@example.com\n  ❯ Exit Claude Code\n    Change login\n    Copy to operator@example.com and continue\n  enter to confirm · esc to exit\n──── x ─\n";
+        for _ in 0..5 {
+            observe(name, dialog);
+            assert!(is_frozen(name), "stays frozen while the dialog is drawn");
+        }
+        assert_eq!(freeze_reason(name), Some(ACCOUNT_SWITCH_REASON));
+        assert!(format!("{:?}", frozen_error(name)).contains("account-switch-followup"));
+        let prompt = "────\n❯ \n────\n";
+        observe(name, prompt);
+        observe(name, prompt);
+        assert!(!is_frozen(name), "released once the dialog is gone");
+    }
+
 }
