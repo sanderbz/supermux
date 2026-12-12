@@ -19,9 +19,11 @@
 //! * the account dialog only when it says `Logged in as <to>` AND offers exactly
 //!   `Copy to <to> and continue`; then that option, and the freeze is lifted once
 //!   the dialog is gone;
-//! * the limit menu by choosing `Wait here, then continue automatically` — it
-//!   costs nothing and resumes by itself after the reset. `usage credits` is
-//!   never chosen;
+//! * the limit menu: it is a leftover of the OLD account's limit (the session
+//!   is still running on that login), so it is closed with Escape and the
+//!   result is `dismissed`. The caller (the orchestrator) then restarts the
+//!   session on the current login and calls again for any account dialog.
+//!   Nothing in the menu is ever chosen, so `usage credits` never;
 //! * anything else on screen: nothing is typed, and the reply says why.
 //!
 //! Who may call it: the owner bearer, or the separate follow-up token whose
@@ -50,8 +52,6 @@ const ACCOUNT_HEADER: &str = "This session belongs to another account";
 const LOGGED_IN_AS: &str = "Logged in as";
 const LIMIT_HEADER: &str = "What do you want to do?";
 const LIMIT_STOP: &str = "Stop and wait for limit to reset";
-const LIMIT_WAIT: &str = "Wait here, then continue automatically";
-const LIMIT_PAID: &str = "usage credits";
 const CONFIRM_FOOTER: &str = "enter to confirm";
 /// A dialog must sit this close to the bottom of the screen to be the live one.
 const BOTTOM_WINDOW: usize = 30;
@@ -102,6 +102,15 @@ fn read_account(after_header: &[&str]) -> Option<Screen> {
 /// previous label (a wrapped line); without it every row is one label.
 fn read_menu(rows: &[&str], numbered: bool) -> Option<Menu> {
     let footer = rows.iter().position(|l| l.trim_start().starts_with(CONFIRM_FOOTER))?;
+    // The LIVE dialog is the last thing drawn: below its footer only the pane's
+    // separator rows may follow. Anything else means the dialog is old output
+    // that the agent's prompt has already replaced.
+    if rows[footer + 1..].iter().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('─')
+    }) {
+        return None;
+    }
     let mut options: Vec<String> = Vec::new();
     let mut caret = None;
     for row in &rows[..footer] {
@@ -161,7 +170,9 @@ pub fn keys_to(from: usize, to: usize) -> Vec<&'static str> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
     /// Move to option `target` (from `caret`) and confirm.
-    Choose { caret: usize, target: usize, kind: &'static str },
+    Choose { caret: usize, target: usize },
+    /// Close the limit menu with Escape; the caller restarts the session.
+    Dismiss,
     Skip(String),
 }
 
@@ -173,18 +184,11 @@ pub fn plan(screen: Option<&Screen>, to: &str) -> Plan {
             }
             let want = format!("Copy to {to} and continue");
             match menu.options.iter().position(|o| *o == want) {
-                Some(target) => Plan::Choose { caret: menu.caret, target, kind: "account" },
+                Some(target) => Plan::Choose { caret: menu.caret, target },
                 None => Plan::Skip("the dialog does not offer 'Copy to <account> and continue' for the approved account".into()),
             }
         }
-        Some(Screen::Limit(menu)) => {
-            match menu.options.iter().position(|o| o.starts_with(LIMIT_WAIT)) {
-                Some(target) if !menu.options[target].contains(LIMIT_PAID) => {
-                    Plan::Choose { caret: menu.caret, target, kind: "limit" }
-                }
-                _ => Plan::Skip("the limit menu has no free 'Wait here, then continue automatically' option".into()),
-            }
-        }
+        Some(Screen::Limit(_)) => Plan::Dismiss,
         None => Plan::Skip("neither the account dialog nor the limit menu is on screen".into()),
     }
 }
@@ -253,7 +257,7 @@ async fn followup_handler(
     Ok(Json(json!({ "ok": true, "data": results })))
 }
 
-/// `(result, reason)`; result is `copied`, `waiting_for_reset` or `skipped`.
+/// `(result, reason)`; result is `copied`, `dismissed` or `skipped`.
 async fn follow_one(state: &AppState, name: &str, to: &str) -> (&'static str, String) {
     match crate::db::sessions::exists(&state.pool, name).await {
         Ok(true) => {}
@@ -265,26 +269,77 @@ async fn follow_one(state: &AppState, name: &str, to: &str) -> (&'static str, St
         Err(e) => return ("skipped", format!("could not read the screen: {e}")),
     };
     let screen = read_screen(&capture);
-    let (caret, target, kind) = match plan(screen.as_ref(), to) {
-        Plan::Choose { caret, target, kind } => (caret, target, kind),
-        Plan::Skip(reason) => return ("skipped", reason),
-    };
-    if let Err(e) = press(state, name, keys_to(caret, target)).await {
-        return ("skipped", format!("could not send the keys: {e}"));
+    match plan(screen.as_ref(), to) {
+        Plan::Skip(reason) => ("skipped", reason),
+        Plan::Choose { caret, target } => match copy(state, name, caret, target).await {
+            Ok(()) => ("copied", String::new()),
+            Err(reason) => ("skipped", reason),
+        },
+        Plan::Dismiss => {
+            if let Err(e) = press(state, name, vec!["Escape"]).await {
+                return ("skipped", format!("could not close the limit menu: {e}"));
+            }
+            if wait_until(state, name, |s| !matches!(s, Some(Screen::Limit(_)))).await {
+                ("dismissed", String::new())
+            } else {
+                ("skipped", "Escape was sent but the limit menu is still on screen".into())
+            }
+        }
     }
-    // Wait for the dialog to go away before calling it done.
+}
+
+async fn copy(state: &AppState, name: &str, caret: usize, target: usize) -> Result<(), String> {
+    let rt = state
+        .runtime_for(name)
+        .await
+        .map_err(|e| format!("no runtime: {e}"))?;
+    if !rt.alive().await {
+        return Err("session is not running".into());
+    }
+    let lock = state.lock_for(name);
+    let _guard = lock.lock().await;
+    let mut at = caret;
+    while at != target {
+        let (key, next) = if target > at { ("Down", at + 1) } else { ("Up", at - 1) };
+        rt.send_key(key).await.map_err(|e| format!("could not send {key}: {e}"))?;
+        let mut moved = false;
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let Ok(now) = super::lifecycle::peek(state, name, 80).await else { continue };
+            if let Some(Screen::Account { menu, .. }) = read_screen(&now) {
+                if menu.caret == next {
+                    moved = true;
+                    break;
+                }
+            }
+        }
+        if !moved {
+            return Err(format!("after {key} the caret was not on option {next}; nothing was confirmed"));
+        }
+        at = next;
+    }
+    super::lifecycle::submit_gap_for(rt.as_ref()).await;
+    rt.send_key("Enter").await.map_err(|e| format!("could not send Enter: {e}"))?;
+    if !wait_until(state, name, |s| s.is_none()).await {
+        return Err("Enter was sent but the account dialog is still on screen".into());
+    }
+    if rt.shell_is_foreground().await == Some(true) {
+        return Err("the dialog is gone but Claude is no longer running in the pane".into());
+    }
+    super::login::unfreeze(name);
+    Ok(())
+}
+
+/// Poll the screen (up to 10 s) until `done` holds for what is on it.
+async fn wait_until(state: &AppState, name: &str, done: impl Fn(Option<&Screen>) -> bool) -> bool {
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let Ok(now) = super::lifecycle::peek(state, name, 80).await else { continue };
-        if read_screen(&now).is_none() {
-            if kind == "account" {
-                super::login::unfreeze(name);
-                return ("copied", String::new());
-            }
-            return ("waiting_for_reset", String::new());
+        if done(read_screen(&now).as_ref()) {
+            return true;
         }
     }
-    ("skipped", "the keys were sent but the dialog is still on screen".into())
+    false
 }
 
 async fn press(state: &AppState, name: &str, keys: Vec<&'static str>) -> anyhow::Result<()> {
@@ -340,24 +395,25 @@ mod tests {
     #[test]
     fn copies_only_to_the_approved_account() {
         let s = read_screen(&account_screen(0, ACCOUNT));
-        assert_eq!(plan(s.as_ref(), ACCOUNT), Plan::Choose { caret: 0, target: 2, kind: "account" });
+        assert_eq!(plan(s.as_ref(), ACCOUNT), Plan::Choose { caret: 0, target: 2 });
         assert!(matches!(plan(s.as_ref(), "someone@else.example"), Plan::Skip(_)));
         let other = read_screen(&account_screen(0, "someone@else.example"));
         assert!(matches!(plan(other.as_ref(), ACCOUNT), Plan::Skip(_)), "logged in as another account");
         assert_eq!(keys_to(0, 2), vec!["Down", "Down", "Enter"]);
         let from_bottom = read_screen(&account_screen(2, ACCOUNT));
-        assert_eq!(plan(from_bottom.as_ref(), ACCOUNT), Plan::Choose { caret: 2, target: 2, kind: "account" });
+        assert_eq!(plan(from_bottom.as_ref(), ACCOUNT), Plan::Choose { caret: 2, target: 2 });
         assert_eq!(keys_to(2, 2), vec!["Enter"]);
     }
 
     #[test]
-    fn the_limit_menu_waits_and_never_pays() {
+    fn the_limit_menu_is_closed_never_answered() {
+        // It belongs to the OLD login: close it (the caller restarts the
+        // session on the new one). Choosing any option (wait for that
+        // account's reset, or usage credits) would be wrong.
         let s = read_screen(LIMIT).unwrap();
         let Screen::Limit(menu) = &s else { panic!("not the limit menu") };
         assert_eq!(menu.options[1], "Wait here, then continue automatically at Dec 17, 12pm", "a wrapped label is joined");
-        assert_eq!(plan(Some(&s), ACCOUNT), Plan::Choose { caret: 0, target: 1, kind: "limit" });
-        let only_paid = LIMIT.replace("2. Wait here, then continue automatically at\n       Dec 17, 12pm\n", "");
-        assert!(matches!(plan(read_screen(&only_paid).as_ref(), ACCOUNT), Plan::Skip(_)));
+        assert_eq!(plan(Some(&s), ACCOUNT), Plan::Dismiss);
     }
 
     #[test]
@@ -367,6 +423,8 @@ mod tests {
         assert!(matches!(plan(None, ACCOUNT), Plan::Skip(_)));
         let old = format!("{}\n{}", account_screen(0, ACCOUNT), "x\n".repeat(BOTTOM_WINDOW + 5));
         assert_eq!(read_screen(&old), None, "a dialog scrolled out of view is not the live one");
+        let answered = format!("{}{}", account_screen(2, ACCOUNT), "────────\n❯ \n────────\n  ? for shortcuts\n");
+        assert_eq!(read_screen(&answered), None, "a dialog with the prompt drawn below it is already answered");
         let unrelated_menu = "  What do you want to do?\n  ❯ 1. Yes\n    2. No\n  enter to confirm\n";
         assert_eq!(read_screen(unrelated_menu), None, "only the limit menu, not any question");
     }
