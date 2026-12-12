@@ -4137,6 +4137,7 @@ pub async fn send_harness_text(
     //
     // The refusal is a 409 with a sentence, not a silent drop: the caller (and
     // the schedule that will retry) is told what is happening.
+    super::account_switch::gate(state, name).await?;
     if super::login::is_frozen(name) {
         return Err(super::login::frozen_error(name));
     }
@@ -4369,6 +4370,7 @@ pub async fn send_feedback_text(
     let text = delivery_text.as_deref().unwrap_or(text);
     let wire = crate::browser_feedback::control::with_hint(state, name, text).await;
     let text = wire.as_str();
+    super::account_switch::gate(state, name).await.map_err(Deferred)?;
     if super::login::is_frozen(name) {
         return Err(Deferred(super::login::frozen_error(name)));
     }
@@ -4473,6 +4475,7 @@ pub async fn send_keys(state: &AppState, name: &str, key: &str) -> Result<(), Ap
     // login flow's own writer (`login::submit_code` and friends), which reaches
     // the runtime directly. A stray `Enter` from anywhere else submits a
     // half-typed credential field.
+    super::account_switch::gate(state, name).await?;
     if super::login::is_frozen(name) {
         return Err(super::login::frozen_error(name));
     }
@@ -4502,6 +4505,7 @@ pub async fn paste(
     submit: bool,
 ) -> Result<(), AppError> {
     reject_wrapper_markup(text)?;
+    super::account_switch::gate(state, name).await?;
     if super::login::is_frozen(name) {
         return Err(super::login::frozen_error(name));
     }

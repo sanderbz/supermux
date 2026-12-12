@@ -42,6 +42,27 @@ use std::time::Duration;
 use crate::error::AppError;
 use crate::state::AppState;
 
+/// Refuse every automatic write (message, delegation, key, paste) while one of
+/// the account-switch screens is open. Typed text there lands IN the dialog: its
+/// caret starts on "Exit Claude Code", so a message's closing Enter quits Claude
+/// and the rest of the text goes to the shell (strato/Reisposter, 2026-12-12).
+/// Only [`followup_handler`] may answer these screens; it presses its keys on the
+/// runtime directly, so this gate does not stop it.
+pub async fn gate(state: &AppState, name: &str) -> Result<(), AppError> {
+    let Ok(rt) = state.runtime_for(name).await else { return Ok(()) };
+    if !rt.alive().await {
+        return Ok(());
+    }
+    let Ok(capture) = super::lifecycle::peek(state, name, 80).await else { return Ok(()) };
+    match read_screen(&capture) {
+        Some(screen) => Err(AppError::Conflict(format!(
+            "session '{name}' shows {}: waiting for account-switch-followup; nothing was typed",
+            screen.describe()
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub fn router_for(state: AppState) -> Router {
     Router::new()
         .route("/api/account-switch/followup", post(followup_handler))
@@ -81,6 +102,14 @@ pub enum Screen {
 }
 
 impl Screen {
+    /// A short name for error messages.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Screen::Account { .. } => "the 'belongs to another account' dialog",
+            Screen::CopyConfirm { .. } => "the 'Copy this session' confirmation",
+            Screen::Limit(_) => "the limit menu",
+        }
+    }
     fn menu(&self) -> &Menu {
         match self {
             Screen::Account { menu, .. } | Screen::CopyConfirm { menu, .. } | Screen::Limit(menu) => menu,
@@ -98,11 +127,11 @@ pub fn read_screen(capture: &str) -> Option<Screen> {
     let tail = &lines[tail_start..];
     // Several dialogs can be in view (an answered one stays in the scrollback
     // above the next). Only the LOWEST title can be the live dialog.
-    let account = tail.iter().rposition(|l| l.trim() == ACCOUNT_HEADER);
+    let account = tail.iter().rposition(|l| l.trim().eq_ignore_ascii_case(ACCOUNT_HEADER));
     let confirm = tail
         .iter()
-        .rposition(|l| l.trim().starts_with(COPY_CONFIRM_PREFIX) && l.trim().ends_with('?'));
-    let limit = tail.iter().rposition(|l| l.trim() == LIMIT_HEADER);
+        .rposition(|l| starts_with_ci(l.trim(), COPY_CONFIRM_PREFIX) && l.trim().ends_with('?'));
+    let limit = tail.iter().rposition(|l| l.trim().eq_ignore_ascii_case(LIMIT_HEADER));
     let lowest = [account, confirm, limit].into_iter().flatten().max()?;
     if Some(lowest) == account {
         return read_account(&tail[lowest + 1..]);
@@ -116,23 +145,27 @@ pub fn read_screen(capture: &str) -> Option<Screen> {
         let menu = read_menu(&tail[lowest + 1..], false)?;
         // The explanation text above the options is not an option.
         let opts: Vec<String> =
-            menu.options.iter().filter(|o| *o == "Continue" || *o == "Go Back").cloned().collect();
+            menu.options
+                .iter()
+                .filter(|o| o.eq_ignore_ascii_case("Continue") || o.eq_ignore_ascii_case("Go Back"))
+                .map(|o| if o.eq_ignore_ascii_case("Continue") { "Continue".to_string() } else { "Go Back".to_string() })
+                .collect();
         if opts != ["Continue", "Go Back"] {
             return None;
         }
         let caret_label = menu.options.get(menu.caret)?.clone();
-        let caret = opts.iter().position(|o| *o == caret_label)?;
+        let caret = opts.iter().position(|o| o.eq_ignore_ascii_case(&caret_label))?;
         return Some(Screen::CopyConfirm { account, menu: Menu { options: opts, caret } });
     }
     let menu = read_menu(&tail[lowest + 1..], true)?;
     menu.options
         .iter()
-        .any(|o| o.starts_with(LIMIT_STOP))
+        .any(|o| starts_with_ci(o, LIMIT_STOP))
         .then_some(Screen::Limit(menu))
 }
 
 fn read_account(after_header: &[&str]) -> Option<Screen> {
-    let at = after_header.iter().position(|l| l.trim_start().starts_with(LOGGED_IN_AS))?;
+    let at = after_header.iter().position(|l| starts_with_ci(l.trim_start(), LOGGED_IN_AS))?;
     let logged_in_as = after_header[at].trim_start()[LOGGED_IN_AS.len()..].trim().to_string();
     if logged_in_as.is_empty() || logged_in_as.contains(char::is_whitespace) {
         return None;
@@ -145,7 +178,7 @@ fn read_account(after_header: &[&str]) -> Option<Screen> {
 /// `numbered`, a label starts with `N. ` and an unnumbered row continues the
 /// previous label (a wrapped line); without it every row is one label.
 fn read_menu(rows: &[&str], numbered: bool) -> Option<Menu> {
-    let footer = rows.iter().position(|l| l.trim_start().starts_with(CONFIRM_FOOTER))?;
+    let footer = rows.iter().position(|l| l.trim_start().to_lowercase().starts_with(CONFIRM_FOOTER))?;
     // The LIVE dialog is the last thing drawn: below its footer only the pane's
     // separator rows may follow. Anything else means the dialog is old output
     // that the agent's prompt has already replaced.
@@ -193,6 +226,12 @@ fn read_menu(rows: &[&str], numbered: bool) -> Option<Menu> {
     (!options.is_empty()).then_some(Menu { options, caret })
 }
 
+/// Claude Code versions differ in capitalisation ("enter to confirm" vs "Enter
+/// to confirm · Esc to cancel"), so every label match ignores ASCII case.
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 fn strip_number(s: &str) -> Option<&str> {
     let (num, rest) = s.split_once(". ")?;
     (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then(|| rest.trim())
@@ -227,7 +266,7 @@ pub fn plan(screen: Option<&Screen>, to: &str) -> Plan {
                 return Plan::Skip("the session is logged in as another account than the approved one".into());
             }
             let want = format!("Copy to {to} and continue");
-            match menu.options.iter().position(|o| *o == want) {
+            match menu.options.iter().position(|o| o.eq_ignore_ascii_case(&want)) {
                 Some(target) => Plan::Choose { caret: menu.caret, target },
                 None => Plan::Skip("the dialog does not offer 'Copy to <account> and continue' for the approved account".into()),
             }
@@ -519,6 +558,20 @@ mod tests {
     fn an_answered_dialog_above_the_next_one_does_not_hide_it() {
         let both = format!("{}{}", account_screen(2, ACCOUNT), confirm_screen(1, ACCOUNT));
         assert!(matches!(read_screen(&both), Some(Screen::CopyConfirm { .. })), "the lowest dialog is the live one");
+    }
+
+    /// strato/builder (2026-12-12): a newer Claude Code capitalises the footer
+    /// and leaves blank rows between options.
+    #[test]
+    fn a_capitalised_footer_is_still_read() {
+        let builder = "  ⎿  You've hit your weekly limit · resets Dec 17, 12pm\n     (Europe/Amsterdam)\n\n❯ /rate-limit-options\n\n────────────────────────────────────────\n  What do you want to do?\n\n  ❯ 1. Stop and wait for limit to reset\n    2. Wait here, then continue automatically at Dec\n       17, 12pm\n    3. Switch to usage credits\n\n  Enter to confirm · Esc to cancel\n──────────────────────────── builder ─\n";
+        let s = read_screen(builder).unwrap();
+        assert!(matches!(s, Screen::Limit(_)));
+        assert_eq!(plan(Some(&s), ACCOUNT), Plan::Dismiss);
+        let upper = account_screen(0, ACCOUNT).replace("enter to confirm · esc to exit", "Enter to confirm · Esc to exit");
+        assert!(matches!(plan(read_screen(&upper).as_ref(), ACCOUNT), Plan::Choose { caret: 0, target: 2 }));
+        let upper_confirm = confirm_screen(1, ACCOUNT).replace("enter to confirm · esc to cancel", "Enter to confirm · Esc to cancel");
+        assert!(matches!(plan(read_screen(&upper_confirm).as_ref(), ACCOUNT), Plan::Choose { caret: 1, target: 0 }));
     }
 
     #[test]
