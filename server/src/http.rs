@@ -87,6 +87,9 @@ pub fn router(state: AppState) -> Router {
         // NO bearer layer; SAME per-session `X-Supermux-Hook-Token` auth, each
         // scope-locked to the calling session's own pane / same-company peers.
         .merge(agents::hook_router_for(state.clone()))
+        // Owner-approved Claude account switch follow-up: authenticates itself
+        // (owner bearer or its own scoped token), see sessions::account_switch.
+        .merge(sessions::account_switch::router_for(state.clone()))
         .merge(public::router_for(state.clone()))
         // P3a — PUBLIC human-auth login surface (`/auth/login|callback|logout|me`).
         // Merged OUTSIDE the bearer layer, beside the public router. Inert unless
