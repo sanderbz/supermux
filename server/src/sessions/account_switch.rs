@@ -17,8 +17,11 @@
 //! two screens for the named sessions, and nothing else:
 //!
 //! * the account dialog only when it says `Logged in as <to>` AND offers exactly
-//!   `Copy to <to> and continue`; then that option, and the freeze is lifted once
-//!   the dialog is gone;
+//!   `Copy to <to> and continue`; then that option. Claude Code then asks
+//!   `Copy this session to <to>?` ("shares its history … with that account",
+//!   `Continue` / `Go Back`); that confirmation is answered with
+//!   [`COPY_CONFIRM_CHOICE`], again only for exactly `<to>` (the owner's choice,
+//!   2026-12-12). The freeze is lifted once both are gone;
 //! * the limit menu: it is a leftover of the OLD account's limit (the session
 //!   is still running on that login), so it is closed with Escape and the
 //!   result is `dismissed`. The caller (the orchestrator) then restarts the
@@ -53,6 +56,11 @@ const LOGGED_IN_AS: &str = "Logged in as";
 const LIMIT_HEADER: &str = "What do you want to do?";
 const LIMIT_STOP: &str = "Stop and wait for limit to reset";
 const CONFIRM_FOOTER: &str = "enter to confirm";
+/// `Copy this session to <account>?` — Claude Code's second step after
+/// `Copy to <account> and continue`.
+const COPY_CONFIRM_PREFIX: &str = "Copy this session to ";
+/// The owner's answer to that confirmation (point 01a26a72, 2026-12-12).
+pub const COPY_CONFIRM_CHOICE: &str = "Continue";
 /// A dialog must sit this close to the bottom of the screen to be the live one.
 const BOTTOM_WINDOW: usize = 30;
 
@@ -67,7 +75,20 @@ pub struct Menu {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
     Account { logged_in_as: String, menu: Menu },
+    /// `Copy this session to <account>?` with `Continue` / `Go Back`.
+    CopyConfirm { account: String, menu: Menu },
     Limit(Menu),
+}
+
+impl Screen {
+    fn menu(&self) -> &Menu {
+        match self {
+            Screen::Account { menu, .. } | Screen::CopyConfirm { menu, .. } | Screen::Limit(menu) => menu,
+        }
+    }
+    fn same_kind(&self, other: &Screen) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
 }
 
 /// Read the live dialog at the bottom of `capture`, if it is one of the two.
@@ -75,16 +96,39 @@ pub fn read_screen(capture: &str) -> Option<Screen> {
     let lines: Vec<&str> = capture.lines().collect();
     let tail_start = lines.len().saturating_sub(BOTTOM_WINDOW);
     let tail = &lines[tail_start..];
-    if let Some(h) = tail.iter().rposition(|l| l.trim() == ACCOUNT_HEADER) {
-        return read_account(&tail[h + 1..]);
+    // Several dialogs can be in view (an answered one stays in the scrollback
+    // above the next). Only the LOWEST title can be the live dialog.
+    let account = tail.iter().rposition(|l| l.trim() == ACCOUNT_HEADER);
+    let confirm = tail
+        .iter()
+        .rposition(|l| l.trim().starts_with(COPY_CONFIRM_PREFIX) && l.trim().ends_with('?'));
+    let limit = tail.iter().rposition(|l| l.trim() == LIMIT_HEADER);
+    let lowest = [account, confirm, limit].into_iter().flatten().max()?;
+    if Some(lowest) == account {
+        return read_account(&tail[lowest + 1..]);
     }
-    if let Some(h) = tail.iter().rposition(|l| l.trim() == LIMIT_HEADER) {
-        let menu = read_menu(&tail[h + 1..], true)?;
-        if menu.options.iter().any(|o| o.starts_with(LIMIT_STOP)) {
-            return Some(Screen::Limit(menu));
+    if Some(lowest) == confirm {
+        let head = tail[lowest].trim();
+        let account = head[COPY_CONFIRM_PREFIX.len()..head.len() - 1].trim().to_string();
+        if account.is_empty() || account.contains(char::is_whitespace) {
+            return None;
         }
+        let menu = read_menu(&tail[lowest + 1..], false)?;
+        // The explanation text above the options is not an option.
+        let opts: Vec<String> =
+            menu.options.iter().filter(|o| *o == "Continue" || *o == "Go Back").cloned().collect();
+        if opts != ["Continue", "Go Back"] {
+            return None;
+        }
+        let caret_label = menu.options.get(menu.caret)?.clone();
+        let caret = opts.iter().position(|o| *o == caret_label)?;
+        return Some(Screen::CopyConfirm { account, menu: Menu { options: opts, caret } });
     }
-    None
+    let menu = read_menu(&tail[lowest + 1..], true)?;
+    menu.options
+        .iter()
+        .any(|o| o.starts_with(LIMIT_STOP))
+        .then_some(Screen::Limit(menu))
 }
 
 fn read_account(after_header: &[&str]) -> Option<Screen> {
@@ -188,6 +232,15 @@ pub fn plan(screen: Option<&Screen>, to: &str) -> Plan {
                 None => Plan::Skip("the dialog does not offer 'Copy to <account> and continue' for the approved account".into()),
             }
         }
+        Some(Screen::CopyConfirm { account, menu }) => {
+            if account != to {
+                return Plan::Skip("the copy confirmation names another account than the approved one".into());
+            }
+            match menu.options.iter().position(|o| o == COPY_CONFIRM_CHOICE) {
+                Some(target) => Plan::Choose { caret: menu.caret, target },
+                None => Plan::Skip("the copy confirmation has no 'Continue' option".into()),
+            }
+        }
         Some(Screen::Limit(_)) => Plan::Dismiss,
         None => Plan::Skip("neither the account dialog nor the limit menu is on screen".into()),
     }
@@ -271,7 +324,7 @@ async fn follow_one(state: &AppState, name: &str, to: &str) -> (&'static str, St
     let screen = read_screen(&capture);
     match plan(screen.as_ref(), to) {
         Plan::Skip(reason) => ("skipped", reason),
-        Plan::Choose { caret, target } => match copy(state, name, caret, target).await {
+        Plan::Choose { .. } => match copy(state, name, screen.expect("Choose implies a screen"), to).await {
             Ok(()) => ("copied", String::new()),
             Err(reason) => ("skipped", reason),
         },
@@ -288,7 +341,13 @@ async fn follow_one(state: &AppState, name: &str, to: &str) -> (&'static str, St
     }
 }
 
-async fn copy(state: &AppState, name: &str, caret: usize, target: usize) -> Result<(), String> {
+/// Answer the account dialog and the copy confirmation that follows it (or the
+/// confirmation alone), each by moving the caret ONE key at a time, confirming on
+/// screen after each key that it landed where expected, and only then Enter. A
+/// lost or merged key therefore never confirms another option (e.g. "Exit
+/// Claude Code" or "Go Back"). Success means: neither screen is left AND Claude,
+/// not the shell, still holds the terminal.
+async fn copy(state: &AppState, name: &str, first: Screen, to: &str) -> Result<(), String> {
     let rt = state
         .runtime_for(name)
         .await
@@ -298,30 +357,46 @@ async fn copy(state: &AppState, name: &str, caret: usize, target: usize) -> Resu
     }
     let lock = state.lock_for(name);
     let _guard = lock.lock().await;
-    let mut at = caret;
-    while at != target {
-        let (key, next) = if target > at { ("Down", at + 1) } else { ("Up", at - 1) };
-        rt.send_key(key).await.map_err(|e| format!("could not send {key}: {e}"))?;
-        let mut moved = false;
-        for _ in 0..12 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let Ok(now) = super::lifecycle::peek(state, name, 80).await else { continue };
-            if let Some(Screen::Account { menu, .. }) = read_screen(&now) {
-                if menu.caret == next {
-                    moved = true;
-                    break;
+    let mut current = Some(first);
+    for _step in 0..3 {
+        let Some(screen) = current.take() else { break };
+        let (caret, target) = match plan(Some(&screen), to) {
+            Plan::Choose { caret, target } => (caret, target),
+            Plan::Skip(reason) => return Err(reason),
+            Plan::Dismiss => return Err("a limit menu appeared while answering the account dialog".into()),
+        };
+        let mut at = caret;
+        while at != target {
+            let (key, next) = if target > at { ("Down", at + 1) } else { ("Up", at - 1) };
+            rt.send_key(key).await.map_err(|e| format!("could not send {key}: {e}"))?;
+            let mut moved = false;
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let Ok(now) = super::lifecycle::peek(state, name, 80).await else { continue };
+                if let Some(s) = read_screen(&now) {
+                    if s.same_kind(&screen) && s.menu().caret == next {
+                        moved = true;
+                        break;
+                    }
                 }
             }
+            if !moved {
+                return Err(format!("after {key} the caret was not on option {next}; nothing was confirmed"));
+            }
+            at = next;
         }
-        if !moved {
-            return Err(format!("after {key} the caret was not on option {next}; nothing was confirmed"));
+        super::lifecycle::submit_gap_for(rt.as_ref()).await;
+        rt.send_key("Enter").await.map_err(|e| format!("could not send Enter: {e}"))?;
+        if !wait_until(state, name, |s| !matches!(s, Some(x) if x.same_kind(&screen))).await {
+            return Err("Enter was sent but the dialog is still on screen".into());
         }
-        at = next;
+        current = match super::lifecycle::peek(state, name, 80).await {
+            Ok(now) => read_screen(&now),
+            Err(_) => None,
+        };
     }
-    super::lifecycle::submit_gap_for(rt.as_ref()).await;
-    rt.send_key("Enter").await.map_err(|e| format!("could not send Enter: {e}"))?;
-    if !wait_until(state, name, |s| s.is_none()).await {
-        return Err("Enter was sent but the account dialog is still on screen".into());
+    if current.is_some() {
+        return Err("a dialog is still on screen after answering".into());
     }
     if rt.shell_is_foreground().await == Some(true) {
         return Err("the dialog is gone but Claude is no longer running in the pane".into());
@@ -414,6 +489,36 @@ mod tests {
         let Screen::Limit(menu) = &s else { panic!("not the limit menu") };
         assert_eq!(menu.options[1], "Wait here, then continue automatically at Dec 17, 12pm", "a wrapped label is joined");
         assert_eq!(plan(Some(&s), ACCOUNT), Plan::Dismiss);
+    }
+
+    fn confirm_screen(caret_row: usize, account: &str) -> String {
+        let mut s = format!("────────\n  Copy this session to {account}?\n  Continuing this conversation in a new account shares its history, including\n  the files that Claude read, with that account.\n");
+        for (i, o) in ["Continue", "Go Back"].iter().enumerate() {
+            s.push_str(if i == caret_row { "  ❯ " } else { "    " });
+            s.push_str(o);
+            s.push('\n');
+        }
+        s.push_str("  enter to confirm · esc to cancel\n──────────── Sanne-Support ─\n");
+        s
+    }
+
+    #[test]
+    fn the_copy_confirmation_continues_only_for_the_approved_account() {
+        let s = read_screen(&confirm_screen(1, ACCOUNT)).unwrap();
+        let Screen::CopyConfirm { account, menu } = &s else { panic!("not the copy confirmation") };
+        assert_eq!(account, ACCOUNT);
+        assert_eq!(menu.options, vec!["Continue".to_string(), "Go Back".to_string()], "the explanation is not an option");
+        assert_eq!(menu.caret, 1, "Claude puts the caret on Go Back");
+        assert_eq!(plan(Some(&s), ACCOUNT), Plan::Choose { caret: 1, target: 0 });
+        assert_eq!(keys_to(1, 0), vec!["Up", "Enter"]);
+        let other = read_screen(&confirm_screen(1, "someone@else.example"));
+        assert!(matches!(plan(other.as_ref(), ACCOUNT), Plan::Skip(_)));
+    }
+
+    #[test]
+    fn an_answered_dialog_above_the_next_one_does_not_hide_it() {
+        let both = format!("{}{}", account_screen(2, ACCOUNT), confirm_screen(1, ACCOUNT));
+        assert!(matches!(read_screen(&both), Some(Screen::CopyConfirm { .. })), "the lowest dialog is the live one");
     }
 
     #[test]
