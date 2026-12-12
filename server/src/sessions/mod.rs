@@ -17,6 +17,7 @@
 //! (start/stop/send/keys/paste/peek/archive/wake/clone) onto [`tmux`]; their
 //! handlers are merged into [`router_for`] alongside the CRUD routes.
 
+pub mod account_switch;
 pub mod activity;
 pub mod auto_actions;
 pub mod chat;
