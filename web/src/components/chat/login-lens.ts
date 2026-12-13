@@ -45,10 +45,11 @@ export interface LoginSighting {
 export const PASTE_PROMPT = 'Paste code here if prompted'
 const INVALID_LINE = 'Invalid code. Please make sure the full code was copied'
 const METHOD_SELECT = 'Select login method:'
-/** The authorize hosts. `claude.ai` is NOT one any more — the flow moved to
- *  `claude.com/cai/oauth/authorize` with `platform.claude.com` as the callback,
- *  and a lens that still allowlists the old host renders a card with no link. */
-export const URL_HOSTS = ['claude.com', 'console.anthropic.com', 'platform.claude.com']
+/** The authorize hosts. 2.1.2xx used `claude.com/cai/oauth/authorize` with
+ *  `platform.claude.com` as the callback; 2.1.346 is back on `claude.ai` with a
+ *  short link (`claude.ai/oauth/authorize?<opaque>`). A lens missing a host
+ *  renders a card with no link. Twin of `login.rs::URL_HOSTS`. */
+export const URL_HOSTS = ['claude.com', 'claude.ai', 'console.anthropic.com', 'platform.claude.com']
 
 /** How far above the bottom of the capture the lens looks. */
 const LOOKBACK = 60
@@ -136,7 +137,12 @@ function isChromeRow(line: string): boolean {
   if (!t) return true
   if (t.startsWith('⏵')) return true
   if (t.includes('────') && t.replace(/[─━═ ]/g, '').length <= 40) return true
-  return t.split('·').every((seg) => FOOTER_HINTS.includes(seg.trim().replace(/\.$/, '')))
+  // The same rule when the session's title fills it and only its last `─` is
+  // left (2.1.346 in a narrow pane).
+  if (t.endsWith(' ─') && line.startsWith(' ')) return true
+  // The footer; 2.1.346 writes it in lower case (`esc to cancel`).
+  const hints = FOOTER_HINTS.map((h) => h.toLowerCase())
+  return t.split('·').every((seg) => hints.includes(seg.trim().replace(/\.$/, '').toLowerCase()))
 }
 
 /** The last row of the window that is not chrome — the element actually waiting. */
@@ -163,6 +169,21 @@ function isPasteRow(line: string): boolean {
   let rest = line.slice(i + PASTE_PROMPT.length).trimStart()
   if (rest.startsWith('>')) rest = rest.slice(1)
   return !/\s/.test(rest.trim())
+}
+
+/**
+ * The field on its own row under the label (2.1.346): `  Paste code here if
+ * prompted` then `  >`. The label must be the nearest non-blank row above the
+ * field, inside the window. Twin of `login.rs::is_split_paste_row`.
+ */
+function isSplitPasteRow(lines: readonly string[], start: number, i: number): boolean {
+  const t = lines[i].trim()
+  if (!t.startsWith('>')) return false
+  if (/\s/.test(t.slice(1).trim())) return false
+  for (let j = i - 1; j >= start; j--) {
+    if (lines[j].trim()) return lines[j].trim() === PASTE_PROMPT
+  }
+  return false
 }
 
 const URL_CHAR = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/
@@ -293,7 +314,7 @@ export function readLogin(capture: string): LoginSighting | null {
 
   // ANCHORED at the bottom, THROUGH THE CHROME — see `isChromeRow`.
   const live = lastLiveRow(lines, start, tail)
-  if (live >= 0 && isPasteRow(lines[live])) {
+  if (live >= 0 && (isPasteRow(lines[live]) || isSplitPasteRow(lines, start, live))) {
     let at = -1
     for (let i = win.length - 1; i >= 0; i--) {
       if (win[i].includes(INVALID_LINE)) {

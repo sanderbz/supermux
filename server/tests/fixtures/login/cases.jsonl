@@ -19,6 +19,9 @@
 {"name": "cc233-method-select", "file": "cc233-method-select.txt", "width": 100, "stage": "method_select", "flow": "account", "options": ["Claude account with subscription · Pro, Max, Team, or Enterprise", "Anthropic Console account · API usage billing", "3rd-party platform · Amazon Bedrock, Microsoft Foundry, or Vertex AI"], "waiting": true}
 {"name": "cc233-invalid", "file": "cc233-invalid.txt", "width": 100, "stage": "invalid", "flow": "account", "message": "Invalid code. Please make sure the full code was copied", "waiting": true}
 {"name": "cc233-oauth-error", "file": "cc233-oauth-error.txt", "width": 100, "stage": "error", "flow": "account", "message": "OAuth error: Request failed with status code 400", "waiting": true}
+{"name": "cc346-paste-prompt", "file": "cc346-paste-prompt.txt", "width": 56, "stage": "paste_prompt", "flow": "account", "url": "https://claude.ai/oauth/authorize?q-T4kZmW8xbRnCvHyJ2pLs7DaEfGuQ5oNiVtXcB3wYrK", "waiting": true}
+{"name": "cc346-field-typed", "file": "cc346-field-typed.txt", "width": 56, "stage": "paste_prompt", "flow": "account", "url": "https://claude.ai/oauth/authorize?q-T4kZmW8xbRnCvHyJ2pLs7DaEfGuQ5oNiVtXcB3wYrK", "waiting": true}
+{"name": "cc346-negative-label-not-above", "file": "cc346-negative-label-not-above.txt", "width": 56, "stage": null, "waiting": false}
 {"name": "codex-device-code", "file": "codex-device-code.txt", "width": 100, "stage": null, "waiting": true, "provider_auth": {"kind": "device_code", "url": "https://chatgpt.com/deviceauth?user_code=FKDL-XMQP", "code": "FKDL-XMQP"}}
 {"name": "codex-apikey-paste", "file": "codex-apikey-paste.txt", "width": 100, "stage": null, "waiting": true, "provider_auth": {"kind": "api_key"}}
 {"name": "codex-method-picker", "file": "codex-method-picker.txt", "width": 100, "stage": null, "waiting": true, "provider_auth": {"kind": "method_picker"}}

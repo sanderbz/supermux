@@ -1,0 +1,20 @@
+ ▐▛███▜▌   Claude Code v2.1.346
+▝▜█████▛▘  Opus 5 · Claude Max
+  ▘▘ ▝▝    /opt/projects/acme
+
+❯ /login
+
+────────────────────────────────────────────────────────
+  Login
+
+  Browser didn't open? Use the URL below to sign in (c
+  to copy)
+
+https://claude.ai/oauth/authorize?q-T4kZmW8xbRnCvHyJ2pLs
+7DaEfGuQ5oNiVtXcB3wYrK
+
+  Paste code here if prompted
+  >
+
+  esc to cancel
+    Fix the release notes for the docs/changelog page… ─
