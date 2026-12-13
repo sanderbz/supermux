@@ -240,6 +240,9 @@ async fn delegate_handler(
             Err(AppError::NotFound(_)) => return Err(unreachable(&state, &session, to).await),
             other => other?,
         };
+    // Delivered: a report to Max also goes to MaxMax Core (mini only; a no-op
+    // without the token file). Never fails the delegate.
+    crate::agents::core_report::enqueue(&state, id, &session, to, &body.prompt).await;
 
     Ok(Json(json!({ "ok": true, "id": id })))
 }
@@ -565,6 +568,38 @@ mod tests {
     }
 
     // ── delegate ────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_report_to_max_is_queued_for_core_and_maxmax_is_not() {
+        let (state, dir) = test_state().await;
+        std::fs::write(
+            dir.join(crate::agents::core_report::TOKEN_FILE),
+            "mmc_sx_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )
+        .unwrap();
+        seed_bot(&state, "max", "tok-max", None).await;
+        seed_bot(&state, "MTB", "tok-mtb", None).await;
+        seed_bot(&state, "MaxMax", "tok-mm", None).await;
+        state
+            .session_runtimes
+            .insert("max".to_string(), Arc::new(LiveStub::default()));
+
+        delegate_handler(State(state.clone()), token_header("tok-mtb"), delegate_body("MTB", "max", "MTB-SCHEDULE klaar"))
+            .await
+            .expect("report to max delivered");
+        delegate_handler(State(state.clone()), token_header("tok-mm"), delegate_body("MaxMax", "max", "eigen"))
+            .await
+            .expect("MaxMax to max delivered");
+
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT from_session, text FROM core_report_outbox")
+                .fetch_all(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, vec![("MTB".to_string(), "MTB-SCHEDULE klaar".to_string())]);
+        state.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn delegate_same_company_peer_ok_and_records_edge() {

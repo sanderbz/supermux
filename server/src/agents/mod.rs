@@ -6,6 +6,7 @@
 //! routes are added here additively — no shared edits.
 
 pub mod briefing;
+pub mod core_report;
 pub mod delegate;
 pub mod hook;
 pub mod library;
