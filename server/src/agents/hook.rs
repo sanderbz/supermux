@@ -240,6 +240,9 @@ async fn delegate_handler(
             Err(AppError::NotFound(_)) => return Err(unreachable(&state, &session, to).await),
             other => other?,
         };
+    // Delivered: queue a copy for every `[[forward]]` rule that matches (none by
+    // default). Never fails the message.
+    crate::agents::forward::enqueue(&state, id, &session, to, &body.prompt).await;
 
     Ok(Json(json!({ "ok": true, "id": id })))
 }

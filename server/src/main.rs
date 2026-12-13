@@ -234,6 +234,8 @@ async fn main() -> anyhow::Result<()> {
     // Background tasks. The workflows tick (and its crash reaper) run here.
     workflows::spawn(state.clone());
     supermux_server::browser_feedback::spawn(state.clone());
+    // `[[forward]]` in config.toml: copies of agent messages posted to a URL.
+    supermux_server::agents::forward::spawn(state.clone());
     // Asks: clear the previous run's hook attachments (awaited, before the
     // listener binds), then prune daily.
     supermux_server::asks::start(&state).await;

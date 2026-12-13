@@ -221,6 +221,26 @@ read_write = []
 
 Paths are refused (with a logged reason) when they are relative, contain `..`, don't exist, go through a symlink, are `/` or the home directory, touch the supermux data directory, or point into another company. The file is read at startup: restart the service, then restart the company's bots.
 
+### Forwarding agent messages
+
+Another system (a task tracker, a chat bridge, an orchestrator) can receive a copy of what agents send a given session with `supermux-message`. Nothing is forwarded unless you add a rule:
+
+```toml
+# ~/.supermux/config.toml
+[[forward]]
+name = "tracker"                       # names the rule in the outbox and the audit log
+to = "lead"                            # messages sent to this session
+url = "https://tracker.example/inbox"
+token_file = "tracker.token"           # optional: sent as a Bearer token; relative to the data dir
+exclude_from = ["lead"]                # optional: senders left out (any case)
+exclude_from_prefix = ["sys-"]         # optional: sender-name prefixes left out
+from_prefix = "box1/"                  # optional: put before the sender's name
+idempotency_prefix = "supermux:"       # optional (default): the Idempotency-Key is this + the message id
+max_text_chars = 20000                 # optional (default): longer text is cut and ends in …
+```
+
+After a message is delivered, supermux posts `{"event":"delegation","id":…,"from":"box1/bot-a","to":"lead","text":…,"ts":"<RFC3339>"}` to `url` with an `Idempotency-Key` header. Only messages a session sends with `supermux-message` are forwarded, never messages a person types. The message itself never waits for the receiver. A 2xx or 409 answer ends the delivery, any other 4xx gives up, and a 5xx, a timeout or a missing token file is retried with a growing pause for up to a day. Every final outcome is in the audit log as `session.forward`. Rules are re-read on every message, so a change needs no restart.
+
 ### Several Claude logins
 
 A host can hold more than one Claude login, for example a personal and a work subscription. Each login gets its own Claude config dir, and one file says which of them new sessions use. Turn it on with one line and restart the service once:

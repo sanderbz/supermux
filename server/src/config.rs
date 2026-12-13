@@ -573,6 +573,14 @@ fn default_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8823))
 }
 
+/// The `config.toml` that [`load`] reads. Features that re-read their own
+/// section at runtime (so a change needs no restart) use this path.
+pub fn config_file_path() -> PathBuf {
+    env_path("SUPERMUX_DATA_DIR")
+        .unwrap_or_else(default_data_dir)
+        .join("config.toml")
+}
+
 /// Load and resolve configuration, creating `data_dir` and the auth-token file
 /// if needed.
 pub fn load() -> Result<Config> {
