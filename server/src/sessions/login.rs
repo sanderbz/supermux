@@ -126,7 +126,14 @@ const INVALID_LINE: &str = "Invalid code. Please make sure the full code was cop
 const METHOD_SELECT: &str = "Select login method:";
 /// The authorize hosts. `claude.ai` is NOT one of them any more — an allowlist
 /// that still says so silently discards the URL and the card renders empty.
-pub const URL_HOSTS: &[&str] = &["claude.com", "console.anthropic.com", "platform.claude.com"];
+/// `claude.ai` is back since 2.1.346, with a short link
+/// (`claude.ai/oauth/authorize?<opaque>`).
+pub const URL_HOSTS: &[&str] = &[
+    "claude.com",
+    "claude.ai",
+    "console.anthropic.com",
+    "platform.claude.com",
+];
 
 /// SGR (and every other escape) removed, because BOTH capture channels reach
 /// these readers and only one of them is plain.
@@ -273,9 +280,17 @@ fn is_chrome_row(line: &str) -> bool {
     {
         return true;
     }
+    // The same rule when the session's title fills it, so only its last `─` is
+    // left (` Fix the release notes for the docs/… ─`, 2.1.346 in a narrow pane).
+    if t.ends_with(" ─") && line.starts_with(' ') {
+        return true;
+    }
     // The dismissal footer, whole or joined by the TUI's own `·` separator.
-    t.split('·')
-        .all(|seg| FOOTER_HINTS.contains(&seg.trim().trim_end_matches('.')))
+    // 2.1.346 writes it in lower case (`esc to cancel`).
+    t.split('·').all(|seg| {
+        let seg = seg.trim().trim_end_matches('.');
+        FOOTER_HINTS.iter().any(|h| h.eq_ignore_ascii_case(seg))
+    })
 }
 
 /// The last row in the window that is not [`is_chrome_row`] — the element that
@@ -303,6 +318,28 @@ fn is_paste_row(line: &str) -> bool {
     let rest = line[i + PASTE_PROMPT.len()..].trim_start();
     let rest = rest.strip_prefix('>').unwrap_or(rest).trim();
     !rest.chars().any(char::is_whitespace)
+}
+
+/// The field on its own row, under the label (2.1.346):
+///
+/// ```text
+///   Paste code here if prompted
+///   >
+/// ```
+///
+/// `i` is the field row; the label must be the nearest non-blank row above it,
+/// inside the window. The same field rule as [`is_paste_row`]: no whitespace.
+fn is_split_paste_row(lines: &[&str], start: usize, i: usize) -> bool {
+    let Some(field) = lines[i].trim().strip_prefix('>') else {
+        return false;
+    };
+    if field.trim().chars().any(char::is_whitespace) {
+        return false;
+    }
+    (start..i)
+        .rev()
+        .find(|&j| !lines[j].trim().is_empty())
+        .is_some_and(|j| lines[j].trim() == PASTE_PROMPT)
 }
 
 /// Characters that may appear in a URL continuation row. Deliberately narrow: a
@@ -479,7 +516,9 @@ pub fn read_login(capture: &str) -> Option<LoginSighting> {
     // not the dialog's own furniture (blank rows, `Esc to cancel`, the box rule,
     // the mode row — see `is_chrome_row`). Anywhere above that it is prose
     // quoting it, or a login that has already been answered.
-    if last_live_row(&lines, start, tail).is_some_and(|i| is_paste_row(lines[i])) {
+    if last_live_row(&lines, start, tail)
+        .is_some_and(|i| is_paste_row(lines[i]) || is_split_paste_row(&lines, start, i))
+    {
         let message = win
             .iter()
             .rposition(|l| l.contains(INVALID_LINE))
