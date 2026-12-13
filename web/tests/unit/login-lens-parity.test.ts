@@ -122,11 +122,12 @@ describe('the URL', () => {
     }
   })
 
-  test('is not read off the old claude.ai host', () => {
-    // The flow moved to claude.com/cai/oauth/authorize. A lens still
-    // allowlisting claude.ai renders a card with no link on it.
-    expect(reassembleUrl(['https://claude.ai/oauth/authorize?x=1'])).toBeUndefined()
+  test('is read off claude.com and off the short claude.ai link, not off another host', () => {
+    // 2.1.2xx: claude.com/cai/oauth/authorize. 2.1.346: claude.ai/oauth/authorize?<opaque>.
+    // A lens missing either renders a card with no link on it.
     expect(reassembleUrl(['https://claude.com/cai/oauth/authorize?x=1'])).toBeDefined()
+    expect(reassembleUrl(['https://claude.ai/oauth/authorize?x=1'])).toBeDefined()
+    expect(reassembleUrl(['https://example.com/oauth/authorize?x=1'])).toBeUndefined()
   })
 })
 

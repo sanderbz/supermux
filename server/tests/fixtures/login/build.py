@@ -444,6 +444,67 @@ case(
     waiting=True,
 )
 
+# ── 2.1.346: the short claude.ai link and the two-row field ─────────────────
+# Captured live on a 56-column pane (2026-12-13). The authorize link is back on
+# `claude.ai` and short; the label and the field's `>` are drawn on SEPARATE
+# rows; the footer is lower-case (`esc to cancel`); and the box rule under the
+# dialog carries the session's long title, so only one `─` of it is left. The
+# opaque part of the link is same-length gibberish.
+URL346 = "https://claude.ai/oauth/authorize?q-T4kZmW8xbRnCvHyJ2pLs7DaEfGuQ5oNiVtXcB3wYrK"
+CC346_WIDTH = 56
+
+
+def cc346(body):
+    """The in-session dialog as 2.1.346 draws it in a narrow pane."""
+    title = " Fix the release notes for the docs/changelog page… ─"
+    return [
+        " ▐▛███▜▌   Claude Code v2.1.346",
+        "▝▜█████▛▘  Opus 5 · Claude Max",
+        "  ▘▘ ▝▝    /opt/projects/acme",
+        "",
+        "❯ /login",
+        "",
+        "─" * CC346_WIDTH,
+        "  Login",
+        "",
+        "  Browser didn't open? Use the URL below to sign in (c",
+        "  to copy)",
+        "",
+        URL346,
+        "",
+    ] + body + ["", "  esc to cancel", title.rjust(CC346_WIDTH)]
+
+
+case(
+    "cc346-paste-prompt",
+    cc346(["  " + PASTE.rstrip(" >"), "  >"]),
+    CC346_WIDTH,
+    stage="paste_prompt",
+    flow="account",
+    url=URL346,
+    waiting=True,
+)
+
+case(
+    "cc346-field-typed",
+    cc346(["  " + PASTE.rstrip(" >"), "  >Zq81xKcVb2LmTr0p#Wn5sYt"]),
+    CC346_WIDTH,
+    stage="paste_prompt",
+    flow="account",
+    url=URL346,
+    waiting=True,
+)
+
+# Prose that ends in a bare `>` under a quoted label is not a field: the label
+# must be the row directly above it.
+case(
+    "cc346-negative-label-not-above",
+    cc346(["  " + PASTE.rstrip(" >"), "  the field above is where the code goes", "  >"]),
+    CC346_WIDTH,
+    stage=None,
+    waiting=False,
+)
+
 # ── 19-21. the other providers ───────────────────────────────────────────────
 # Detected and EXPLAINED, not driven: codex's and kimi's device lifecycles are
 # their own, and a half-automation that gets the timing wrong is worse than a

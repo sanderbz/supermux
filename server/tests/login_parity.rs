@@ -165,14 +165,17 @@ fn reassembly_stops_at_every_row_a_wrap_could_not_have_produced() {
     }
 }
 
-/// `claude.ai` is not an authorize host any more. A lens that still allowlists it
-/// (and only it) renders a card with no link on it.
+/// Both authorize hosts are read: `claude.com/cai/oauth/authorize` (2.1.2xx) and
+/// the short `claude.ai/oauth/authorize?…` link 2.1.346 is back on. A lens that
+/// misses either renders a card with no link on it. Another host is not a login.
 #[test]
-fn the_authorize_host_is_claude_dot_com() {
-    let lines = ["https://claude.ai/oauth/authorize?x=1"];
-    assert_eq!(reassemble_url(&lines), None);
+fn the_authorize_host_is_claude_dot_com_or_claude_dot_ai() {
     let lines = ["https://claude.com/cai/oauth/authorize?x=1"];
     assert!(reassemble_url(&lines).is_some());
+    let lines = ["https://claude.ai/oauth/authorize?x=1"];
+    assert!(reassemble_url(&lines).is_some());
+    let lines = ["https://example.com/oauth/authorize?x=1"];
+    assert_eq!(reassemble_url(&lines), None);
 }
 
 /// The other providers. supermux does not DRIVE the other providers' device flows
