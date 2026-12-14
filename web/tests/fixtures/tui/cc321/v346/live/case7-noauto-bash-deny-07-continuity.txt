@@ -1,0 +1,28 @@
+operator@supermux-host-00 work2 %  source ~/.zprofile 2>/dev/null; source ~/.bas
+h_profile 2>/dev/null; source ~/.profile 2>/dev/null; export EDITOR='/private/tm
+p/claude-501/ccv/d/bin/supermux-edit' VISUAL='/private/tmp/claude-501/ccv/d/bin/
+supermux-edit'; export PATH='/private/tmp/claude-501/ccv/d/bin':"$PATH":"$HOME/.
+local/bin"; claude --resume '06821bdd-0cae-4915-a64a-ed8f19c933d8'
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work2
+
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work2
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work2
+
+
+❯ /clear                                                                        
+
+❯ scenario:bashaccess:17                                                        
+
+⏺ Bash(touch /private/tmp/claude-501/ccv/work/bash17.txt)
+  ⎿  Interrupted · What should Claude do instead?
+
+──────────────────────────────────────────────────────────────────── cc-noauto ─
+❯  
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts

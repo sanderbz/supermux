@@ -538,11 +538,14 @@ function readFamily(
     return 'plan'
   }
   // Permission: a `Do you want …?` line + option 1 EXACTLY `Yes` + the footer.
+  // The footer tokens are matched without case: 2.1.346 writes them as
+  // `tab to amend · esc to cancel`. `tab to amend` stays REQUIRED (see above).
+  const footer = whole.toLowerCase()
   if (
     /Do you want[^?]{0,200}\?/.test(whole) &&
     first === 'Yes' &&
-    whole.includes('Esc to cancel') &&
-    whole.includes('Tab to amend')
+    footer.includes('esc to cancel') &&
+    footer.includes('tab to amend')
   ) {
     return 'permission'
   }
