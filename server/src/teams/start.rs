@@ -296,6 +296,7 @@ pub async fn start_team(
             connectors: None,
             // Boots on the daemon default Claude login.
             config_dir: None,
+            agent_bin: Default::default(),
         },
     )
     .await?;
@@ -721,6 +722,7 @@ mod tests {
                 company_id: None,
                 archive_on_stop: None,
                 config_dir: None,
+                agent_bin: Default::default(),
                 ..Default::default()
             },
         )
@@ -775,6 +777,7 @@ mod tests {
                 company_id: None,
                 archive_on_stop: None,
                 config_dir: None,
+                agent_bin: Default::default(),
                 ..Default::default()
             },
         )
@@ -818,6 +821,7 @@ mod tests {
                 company_id: None,
                 archive_on_stop: None,
                 config_dir: None,
+                agent_bin: Default::default(),
                 ..Default::default()
             },
         )
@@ -868,6 +872,7 @@ mod tests {
                 company_id: None,
                 archive_on_stop: None,
                 config_dir: None,
+                agent_bin: Default::default(),
                 ..Default::default()
             },
         )
