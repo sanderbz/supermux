@@ -67,6 +67,7 @@ async fn insert_session(state: &AppState, name: &str) {
         model: String::new(),
         archive_on_stop: false,
         config_dir: String::new(),
+        agent_bin: Default::default(),
     };
     db::sessions::create(&state.pool, &new).await.unwrap();
 }

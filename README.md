@@ -259,6 +259,18 @@ echo main > "$A/ACTIVE"                 # back to the normal login
 - Company bots get read-write access to their account dir inside the sandbox. Only the owner can choose a session's login. Company members cannot, at create or later.
 - **macOS:** Claude Code keeps each login in the Keychain, under an entry tied to the exact `CLAUDE_CONFIG_DIR` string. Sign in with exactly `<claude_accounts_dir>/<label>`, as above: no trailing slash, no `~`, and no other path to the same folder. Otherwise the session starts logged out. On Linux the login is a file inside the dir.
 
+### A Codex release per session
+
+A Codex session normally runs `codex` from the service user's PATH. To run one session on another release, for example a newer one while the rest stay put, give it its own binary (absolute path to an executable, local sessions only; applies at its next start, `""` returns it to PATH):
+
+```bash
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  http://127.0.0.1:8823/api/sessions/<name>/config \
+  -d '{"agent_bin": "/home/you/.codex/packages/standalone/releases/<version>/bin/codex"}'
+```
+
+`agent_bin` is also accepted on `POST /api/sessions`. A newer Codex may migrate the state databases in `~/.codex` that older sessions still use; give such a session its own database folder with `-c sqlite_home=<dir>` in its flags. In a company sandbox, keep both under `~/.codex`, which company bots can reach.
+
 ### Running Claude as root (containers)
 
 Claude Code refuses to start with bypass permissions (`--dangerously-skip-permissions`, or `--permission-mode bypassPermissions`) when it runs as root, unless `IS_SANDBOX=1` is set. That check is there for a reason: a root shell with no permission prompts can change anything on the machine. supermux leaves it on.

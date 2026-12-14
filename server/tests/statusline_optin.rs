@@ -105,6 +105,7 @@ async fn session_create_and_start_never_install_the_statusline() {
             company_id: None,
             archive_on_stop: None,
             config_dir: None,
+            agent_bin: Default::default(),
             ..Default::default()
         },
     )

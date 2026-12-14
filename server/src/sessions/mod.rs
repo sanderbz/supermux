@@ -364,6 +364,9 @@ pub struct SessionView {
     /// tile renders its last path segment as a small tag so the account a
     /// session runs on is visible without opening the info panel.
     pub config_dir: String,
+    /// The session's own agent binary (migration 0054); empty = the provider's
+    /// command on PATH. ADDITIVE field, always present.
+    pub agent_bin: String,
     /// Last 6 lines of `last_capture`, ANSI-stripped.
     pub preview_lines: Vec<String>,
     /// Same last 6 lines, with SGR escape sequences preserved — the colour-true
@@ -771,6 +774,7 @@ fn view(
         restart_required: false,
         archive_on_stop: s.archive_on_stop != 0,
         config_dir: s.config_dir.clone(),
+        agent_bin: s.agent_bin.clone(),
         preview_lines: preview_lines(last_capture),
         preview_ansi: last_n_lines(last_capture_ansi, 20),
         activity: act.as_ref().and_then(|a| a.activity.clone()),
@@ -995,6 +999,34 @@ pub(crate) fn valid_config_dir(raw: &str) -> Result<String, String> {
         return Err(format!("config_dir '{cleaned}' is not an existing directory"));
     }
     Ok(cleaned.to_string())
+}
+
+/// Validate a session's own agent binary (migration 0054): an absolute path over
+/// `[A-Za-z0-9._/-]` (so nothing shell-meta reaches the launch line), at most 512
+/// chars, that is an existing executable file on this host (symlinks followed).
+pub(crate) fn valid_agent_bin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return Err(format!("agent_bin '{trimmed}' must be an absolute path"));
+    }
+    if !CONFIG_DIR_RE.is_match(trimmed) {
+        return Err(
+            "invalid agent_bin (allowed: letters, digits, '.', '_', '/', '-'; max 512 chars)"
+                .to_string(),
+        );
+    }
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(trimmed) {
+        Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => Ok(trimmed.to_string()),
+        Ok(_) => Err(format!("agent_bin '{trimmed}' is not an executable file")),
+        Err(_) => Err(format!("agent_bin '{trimmed}' does not exist")),
+    }
+}
+
+/// Which providers honour `agent_bin`. Codex only for now: its launch line is
+/// one command, so a pinned binary swaps in cleanly.
+pub(crate) fn takes_agent_bin(provider: &str) -> bool {
+    provider == "codex"
 }
 
 fn valid_provider(provider: &str) -> bool {
@@ -1352,6 +1384,12 @@ pub struct CreateInput {
     /// [`lifecycle::launches_claude`]).
     #[serde(default)]
     pub config_dir: Option<String>,
+    /// The session's own agent binary (migration 0054): an absolute path to an
+    /// executable used instead of the provider's command on PATH, e.g. a second
+    /// Codex release next to the default one. Codex sessions only, local only;
+    /// see [`valid_agent_bin`]. Absent or blank = PATH.
+    #[serde(default)]
+    pub agent_bin: Option<String>,
     /// The company a new session is created into (migration 0032). Absent /
     /// null => a main bot (`company_id` NULL). When set, the create path keeps
     /// `dir` inside the company's `root_dir`: an explicit client-supplied `dir`
@@ -1559,6 +1597,23 @@ pub async fn create(state: &AppState, input: CreateInput) -> Result<SessionView,
         }
     };
 
+    let agent_bin = match input.agent_bin.as_deref().map(str::trim) {
+        None | Some("") => String::new(),
+        Some(raw) => {
+            if input.host_id.is_some() {
+                return Err(AppError::BadRequest(
+                    "agent_bin is only supported for local sessions".into(),
+                ));
+            }
+            if !takes_agent_bin(&provider) {
+                return Err(AppError::BadRequest(format!(
+                    "agent_bin only applies to Codex sessions, not '{provider}'"
+                )));
+            }
+            valid_agent_bin(raw).map_err(AppError::BadRequest)?
+        }
+    };
+
     if db::sessions::exists(&state.pool, &name).await? {
         return Err(AppError::Conflict(format!(
             "session '{name}' already exists"
@@ -1683,6 +1738,8 @@ pub async fn create(state: &AppState, input: CreateInput) -> Result<SessionView,
         // Empty = the daemon default Claude config dir; a non-empty value is
         // the validated absolute path this session's Claude boots on.
         config_dir,
+        // Empty = the provider's command on PATH (migration 0054).
+        agent_bin,
     };
     db::sessions::create(&state.pool, &new).await?;
     // End of the guarded section: the row exists now, so a concurrent spawn on
@@ -1979,6 +2036,11 @@ pub struct ConfigInput {
     /// row, and for a session with a conversation when the new dir does not share
     /// the transcript tree (the restart would come up without that conversation).
     pub config_dir: Option<String>,
+    /// The session's own agent binary (migration 0054). Same validation as on
+    /// create; `Some("")` returns it to PATH. Codex sessions only, local only. A
+    /// launch-line change: `restart_required: true`.
+    #[serde(default)]
+    pub agent_bin: Option<String>,
 }
 
 pub async fn config_patch(
@@ -2214,6 +2276,30 @@ pub async fn config_patch(
             }
         }
         db::sessions::set_config_dir(&state.pool, &current, &value).await?;
+        restart_required = true;
+        changed = true;
+    }
+    if let Some(v) = patch.agent_bin {
+        let row = db::sessions::get(&state.pool, &current)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("session '{current}' not found")))?;
+        let value = if v.trim().is_empty() {
+            String::new()
+        } else {
+            if row.host_id.is_some() {
+                return Err(AppError::BadRequest(
+                    "agent_bin is local-only; a remote-host session cannot take one".into(),
+                ));
+            }
+            if !takes_agent_bin(&row.provider) {
+                return Err(AppError::BadRequest(format!(
+                    "agent_bin only applies to Codex sessions, not '{}'",
+                    row.provider
+                )));
+            }
+            valid_agent_bin(&v).map_err(AppError::BadRequest)?
+        };
+        db::sessions::set_agent_bin(&state.pool, &current, &value).await?;
         restart_required = true;
         changed = true;
     }
@@ -3425,6 +3511,7 @@ mod tests {
             company_id: None,
             archive_on_stop: None,
             config_dir: None,
+            agent_bin: Default::default(),
             ..Default::default()
         }
     }
@@ -4109,6 +4196,29 @@ mod tests {
     }
 
     /// An all-`None` ConfigInput — each test overrides just the field it exercises.
+    #[test]
+    fn agent_bin_must_be_an_absolute_executable_without_shell_characters() {
+        let dir = std::env::temp_dir().join(format!("supermux-agentbin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("codex");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, "x").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(valid_agent_bin(exe.to_str().unwrap()).unwrap(), exe.to_str().unwrap());
+        assert!(valid_agent_bin("codex").is_err(), "relative");
+        assert!(valid_agent_bin("/tmp/x;rm -rf /").is_err(), "shell characters");
+        assert!(valid_agent_bin(plain.to_str().unwrap()).is_err(), "not executable");
+        assert!(valid_agent_bin(dir.to_str().unwrap()).is_err(), "a directory");
+        assert!(valid_agent_bin(dir.join("missing").to_str().unwrap()).is_err(), "missing");
+        assert!(takes_agent_bin("codex"));
+        assert!(!takes_agent_bin("claude"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn blank_config() -> ConfigInput {
         ConfigInput {
             rename: None,
@@ -4126,6 +4236,7 @@ mod tests {
             memory: None,
             skills: None,
             config_dir: None,
+            agent_bin: Default::default(),
         }
     }
 
@@ -4192,6 +4303,7 @@ mod tests {
                 memory: None,
                 skills: None,
                 config_dir: None,
+                agent_bin: Default::default(),
             },
         )
         .await
@@ -4237,6 +4349,7 @@ mod tests {
                 memory: None,
                 skills: None,
                 config_dir: None,
+                agent_bin: Default::default(),
             },
         )
         .await
@@ -4380,6 +4493,7 @@ mod tests {
             memory: None,
             skills: None,
             config_dir: None,
+            agent_bin: Default::default(),
         }
     }
 
@@ -4416,6 +4530,7 @@ mod tests {
             memory: None,
             skills: None,
             config_dir: None,
+            agent_bin: Default::default(),
         }
     }
 
