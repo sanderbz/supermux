@@ -2732,6 +2732,7 @@ mod boot_reconcile_tests {
             company_id: None,
             archive_on_stop: None,
             config_dir: None,
+            agent_bin: Default::default(),
             ..Default::default()
         };
         crate::sessions::create(state, inp).await.expect("create");
@@ -2936,6 +2937,7 @@ mod dead_holder_tests {
             company_id: None,
             archive_on_stop: None,
             config_dir: None,
+            agent_bin: Default::default(),
             ..Default::default()
         };
         crate::sessions::create(state, inp).await.expect("create");

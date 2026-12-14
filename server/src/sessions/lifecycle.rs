@@ -693,7 +693,15 @@ fn build_launch_command(
         "codex" => {
             // Keep Codex in the normal terminal buffer so the browser terminal
             // retains scrollback. This is Codex CLI's documented TUI flag.
-            let mut parts = vec!["codex".to_string(), "--no-alt-screen".to_string()];
+            // The session's own binary (migration 0054), else `codex` on PATH. The
+            // path was validated on write (absolute, `[A-Za-z0-9._/-]`), and is
+            // escaped here anyway.
+            let cx = if s.agent_bin.trim().is_empty() {
+                "codex".to_string()
+            } else {
+                shell_escape::unix::escape(std::borrow::Cow::Borrowed(s.agent_bin.trim())).into_owned()
+            };
+            let mut parts = vec![cx.clone(), "--no-alt-screen".to_string()];
             let defaults = config.provider_defaults.codex_flags.trim();
             if !defaults.is_empty() {
                 parts.push(defaults.to_string());
@@ -754,12 +762,12 @@ fn build_launch_command(
                      printf '\\nCodex CLI installation failed. Check the output above, then retry this session.\\n'; \
                    fi; \
                  fi; \
-                 if command -v codex >/dev/null 2>&1; then \
-                   if codex login status >/dev/null 2>&1; then \
+                 if command -v {cx} >/dev/null 2>&1; then \
+                   if {cx} login status >/dev/null 2>&1; then \
                      {codex}; \
                    else \
                      printf '\\nCodex needs a one-time login for this user.\\n'; \
-                     codex login --device-auth && {codex}; \
+                     {cx} login --device-auth && {codex}; \
                    fi; \
                  else \
                    printf '\\nCodex CLI is unavailable. Install it and retry this session.\\n'; \
@@ -6274,6 +6282,7 @@ mod company_confinement_gate_tests {
             role_id: None,
             archive_on_stop: 0,
             config_dir: String::new(),
+            agent_bin: Default::default(),
         }
     }
 
@@ -6582,6 +6591,7 @@ mod build_env_tests {
             role_id: None,
             archive_on_stop: 0,
             config_dir: String::new(),
+            agent_bin: Default::default(),
         };
 
         let (command, resume_intended) = build_launch_command(&config, &session, &[]);
@@ -6598,6 +6608,72 @@ mod build_env_tests {
         // launch — the picker-escape anti-hang stays armed for it (a fresh start).
         assert!(!resume_intended, "codex launch must not be resume-intended");
         assert!(!command.contains("--resume"));
+    }
+
+    /// A session's own binary (migration 0054) replaces `codex` everywhere the
+    /// launch line runs it: the PATH check, the login check, the device login and
+    /// both invocations. Without it the line is the PATH `codex` as before.
+    #[test]
+    fn codex_launch_uses_the_sessions_own_binary() {
+        let config = cfg();
+        let mut session = Session {
+            name: "codex-pinned".into(),
+            display_name: String::new(),
+            dir: "/tmp".into(),
+            desc: String::new(),
+            provider: "codex".into(),
+            flags: String::new(),
+            pinned: 0,
+            archived: 0,
+            auto_continue: 0,
+            auto_continue_msg: String::new(),
+            rate_limit_resume_text: String::new(),
+            tags: "[]".into(),
+            creator: String::new(),
+            branch: String::new(),
+            worktree: 0,
+            worktree_repo: String::new(),
+            mcp: String::new(),
+            created_at: 0,
+            start_count: 0,
+            last_started: 0,
+            last_send: 0,
+            last_send_text: String::new(),
+            task_summary: String::new(),
+            cc_session_name: String::new(),
+            cc_conversation_id: String::new(),
+            codex_session_id: String::new(),
+            start_error: String::new(),
+            team_name: None,
+            host_id: None,
+            company_id: None,
+            mark_pin: None,
+            runtime: "tmux".into(),
+            notif: "inherit".into(),
+            seen_ts: None,
+            seen_count: None,
+            seen_epoch: None,
+            model: String::new(),
+            memory: String::new(),
+            skills: "[]".into(),
+            role_id: None,
+            archive_on_stop: 0,
+            config_dir: String::new(),
+            agent_bin: "/opt/tools/codex-0.177/bin/codex".into(),
+        };
+        let (command, _) = build_launch_command(&config, &session, &[]);
+        let bin = "/opt/tools/codex-0.177/bin/codex";
+        assert!(command.contains(&format!("command -v {bin} >/dev/null 2>&1")));
+        assert!(command.contains(&format!("{bin} login status >/dev/null 2>&1")));
+        assert!(command.contains(&format!("{bin} login --device-auth")));
+        assert_eq!(command.matches(&format!("{bin} --no-alt-screen")).count(), 2);
+        assert!(!command.contains(" codex login status"));
+
+        session.agent_bin = String::new();
+        let (plain, _) = build_launch_command(&config, &session, &[]);
+        assert!(plain.contains("codex login status >/dev/null 2>&1"));
+        assert_eq!(plain.matches("codex --no-alt-screen").count(), 2);
+        assert!(!plain.contains("/opt/tools"));
     }
 
     /// `resume_intended` mirrors whether the Claude launch actually carries
@@ -6650,6 +6726,7 @@ mod build_env_tests {
             role_id: None,
             archive_on_stop: 0,
             config_dir: String::new(),
+            agent_bin: Default::default(),
         };
 
         // Fresh: no cc handles → `--name`, not resume-intended.
@@ -6725,6 +6802,7 @@ mod build_env_tests {
             role_id: None,
             archive_on_stop: 0,
             config_dir: "/home/agent/.claude-second".into(),
+            agent_bin: Default::default(),
         };
 
         let (command, _resume) = build_launch_command(&config, &base, &[]);
@@ -6812,6 +6890,7 @@ mod build_env_tests {
             role_id: None,
             archive_on_stop: 0,
             config_dir: String::new(),
+            agent_bin: Default::default(),
         };
 
         let (command, _resume) = build_launch_command(&config, &session, &[]);
@@ -6914,6 +6993,7 @@ mod build_env_tests {
             role_id: None,
             archive_on_stop: 0,
             config_dir: "/home/agent/.claude-second".into(),
+            agent_bin: Default::default(),
         };
         // `shell` is deliberately absent: `start` settles a shell session
         // without ever calling this builder, so there is no launch line to
@@ -6976,6 +7056,7 @@ mod build_env_tests {
             role_id: None,
             archive_on_stop: 0,
             config_dir: String::new(),
+            agent_bin: Default::default(),
         };
 
         let (command, _resume) = build_launch_command(&config, &session, &[]);
@@ -7211,6 +7292,7 @@ mod build_env_tests {
             role_id: None,
             archive_on_stop: 0,
             config_dir: String::new(),
+            agent_bin: Default::default(),
         }
     }
 
