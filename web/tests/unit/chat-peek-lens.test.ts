@@ -605,3 +605,23 @@ describe('readNotice — the quota noun and the gutter anchor', () => {
     }
   })
 })
+
+describe('the 2.1.346 permission footer (lower case)', () => {
+  // 2.1.346 draws `tab to amend · esc to cancel` instead of
+  // `Esc to cancel · Tab to amend`. The tokens match without case, and
+  // `tab to amend` is still required.
+  const v346 = readFileSync(
+    join(__dirname, '../fixtures/tui/cc321/v346/01-bash-access-caret1.txt'),
+    'utf8',
+  )
+
+  test('is sighted as a permission dialog', () => {
+    expect(v346).toContain('tab to amend · esc to cancel')
+    expect(readLens(v346).dialog?.family).toBe('permission')
+  })
+
+  test('without `tab to amend` it is not a permission dialog', () => {
+    const noAmend = v346.replace('tab to amend · ', '')
+    expect(readLens(noAmend).dialog?.family).not.toBe('permission')
+  })
+})
