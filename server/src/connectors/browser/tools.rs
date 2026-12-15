@@ -1825,10 +1825,30 @@ mod tests {
     // ── real-chrome end-to-end (phase 3's whole claim) ──────────────────────
 
     /// A page whose content is unambiguous to read back, and which can prove a
-    /// click landed.
-    fn tool_page() -> String {
+    /// click landed. Served over http from a throwaway loopback listener: the
+    /// agent `navigate` accepts only http, https and about:blank, so the old
+    /// `data:` fixture is (correctly) refused now.
+    async fn tool_page() -> String {
         let html = "<title>Phase3</title><body><h1 id=h>hello-from-phase-3</h1><button id=b onclick=\"document.getElementById('h').textContent='clicked-ok'\">go</button></body>";
-        format!("data:text/html,{}", html.replace(' ', "%20"))
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
     }
 
     async fn call(state: &AppState, session: &str, token: &str, tool: &str, args: Value) -> (StatusCode, Value) {
@@ -1869,7 +1889,7 @@ mod tests {
         seed_session(&state, "driver", "tok-driver", true).await;
 
         // ── 1. the agent's own loop ─────────────────────────────────────────
-        let (st, v) = call(&state, "driver", "tok-driver", "navigate", json!({ "url": tool_page() })).await;
+        let (st, v) = call(&state, "driver", "tok-driver", "navigate", json!({ "url": tool_page().await })).await;
         assert_eq!(st, StatusCode::OK, "navigate: {v}");
         assert_eq!(v["result"]["navigated"], json!(true));
         assert_eq!(v["result"]["title"], json!("Phase3"), "read the live title back");
@@ -2036,7 +2056,7 @@ mod tests {
 
         /// Open a page for `session` through the real endpoint.
         async fn open_page(state: &AppState, session: &str, token: &str) {
-            let (st, v) = call(state, session, token, "navigate", json!({ "url": tool_page() })).await;
+            let (st, v) = call(state, session, token, "navigate", json!({ "url": tool_page().await })).await;
             assert_eq!(st, StatusCode::OK, "navigate for {session}: {v}");
             assert_eq!(
                 state.browser.context_count().await,
@@ -2214,7 +2234,8 @@ mod tests {
             "the refused navigation must not have moved the page: {v}"
         );
 
-        // A javascript: URL can never satisfy the allowlist.
+        // A javascript: URL never reaches the allowlist: the scheme gate
+        // refuses it first, before the tab is even resolved.
         let (st, _) = call(
             &state,
             "alice",
@@ -2223,7 +2244,7 @@ mod tests {
             json!({ "tab": "tb_originscope1", "url": "javascript:1" }),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // ── THE LANDING HALF ────────────────────────────────────────────────
         // Navigate to an ON-allowlist URL whose PAGE then takes the tab
