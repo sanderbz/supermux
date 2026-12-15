@@ -633,18 +633,16 @@ async fn get_raw(
                 };
                 let content_range = format!("bytes {}-{}/{}", r.start, r.end, total);
                 let len = r.len().to_string();
-                return build(
-                    StatusCode::PARTIAL_CONTENT,
-                    &[
-                        (header::CONTENT_TYPE, &mime),
-                        (header::CONTENT_RANGE, &content_range),
-                        (header::ACCEPT_RANGES, "bytes"),
-                        (header::CONTENT_LENGTH, &len),
-                        (header::ETAG, &etag),
-                        (header::CACHE_CONTROL, CACHE_HEADER),
-                    ],
-                    Body::from(buf),
-                );
+                let mut hs: Vec<(header::HeaderName, &str)> = vec![
+                    (header::CONTENT_TYPE, &mime),
+                    (header::CONTENT_RANGE, &content_range),
+                    (header::ACCEPT_RANGES, "bytes"),
+                    (header::CONTENT_LENGTH, &len),
+                    (header::ETAG, &etag),
+                    (header::CACHE_CONTROL, CACHE_HEADER),
+                ];
+                hs.extend(content_safety_headers(&mime));
+                return build(StatusCode::PARTIAL_CONTENT, &hs, Body::from(buf));
             }
             None => {
                 let cr = format!("bytes */{total}");
@@ -660,17 +658,15 @@ async fn get_raw(
     // Full body.
     let bytes = read_all(&transport, &abs).await?;
     let len = total.to_string();
-    build(
-        StatusCode::OK,
-        &[
-            (header::CONTENT_TYPE, &mime),
-            (header::ACCEPT_RANGES, "bytes"),
-            (header::CONTENT_LENGTH, &len),
-            (header::ETAG, &etag),
-            (header::CACHE_CONTROL, CACHE_HEADER),
-        ],
-        Body::from(bytes),
-    )
+    let mut hs: Vec<(header::HeaderName, &str)> = vec![
+        (header::CONTENT_TYPE, &mime),
+        (header::ACCEPT_RANGES, "bytes"),
+        (header::CONTENT_LENGTH, &len),
+        (header::ETAG, &etag),
+        (header::CACHE_CONTROL, CACHE_HEADER),
+    ];
+    hs.extend(content_safety_headers(&mime));
+    build(StatusCode::OK, &hs, Body::from(bytes))
 }
 
 /// `POST /api/fs/upload` — multipart upload into a chosen directory.
@@ -1169,16 +1165,13 @@ async fn serve_upload(
         .map_err(|_| AppError::NotFound("upload not found".into()))?;
     let mime = mime_for(&path);
     let disposition = upload_disposition(&mime);
-    build(
-        StatusCode::OK,
-        &[
-            (header::CONTENT_TYPE, &mime),
-            (header::CACHE_CONTROL, "private, max-age=3600"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::CONTENT_DISPOSITION, disposition),
-        ],
-        Body::from(bytes),
-    )
+    let mut hs: Vec<(header::HeaderName, &str)> = vec![
+        (header::CONTENT_TYPE, &mime),
+        (header::CACHE_CONTROL, "private, max-age=3600"),
+        (header::CONTENT_DISPOSITION, disposition),
+    ];
+    hs.extend(content_safety_headers(&mime));
+    build(StatusCode::OK, &hs, Body::from(bytes))
 }
 
 /// Small allowlist of MIME types that are safe to render inline from
@@ -1510,6 +1503,45 @@ fn is_writable_target(p: &Path) -> bool {
 
 fn mime_for(p: &Path) -> String {
     mime_guess::from_path(p).first_or_octet_stream().to_string()
+}
+
+/// The CSP that turns a served file into an INERT document: an opaque origin
+/// with no scripts, forms, popups or plugins (no `allow-*` tokens at all). It
+/// only matters when the file is opened as a top-level document ("Open raw");
+/// as an `<img>` / `<video>` subresource a response CSP is ignored.
+pub(crate) const SANDBOX_CSP: &str = "sandbox";
+
+/// Types that are inert when the browser opens them as a document and so keep
+/// rendering exactly as before: raster images, audio, video, plain text and
+/// PDF (Chrome's PDF viewer breaks under a sandbox CSP). Everything else (HTML,
+/// XHTML, SVG, any XML, JavaScript, unknown and octet-stream bytes) gets
+/// [`SANDBOX_CSP`]: an allowlist, so a type nobody thought of fails closed.
+pub(crate) fn is_inert_inline(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(
+        m.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+            | "text/plain"
+            | "application/pdf"
+    ) || m.starts_with("video/")
+        || m.starts_with("audio/")
+}
+
+/// The headers every route serving user/agent-controlled bytes adds: never
+/// sniff, and sandbox anything that is not [inert](is_inert_inline).
+pub(crate) fn content_safety_headers(mime: &str) -> Vec<(header::HeaderName, &'static str)> {
+    let mut h = vec![(header::X_CONTENT_TYPE_OPTIONS, "nosniff")];
+    if !is_inert_inline(mime) {
+        h.push((header::CONTENT_SECURITY_POLICY, SANDBOX_CSP));
+    }
+    h
 }
 
 fn b64_standard() -> base64::engine::general_purpose::GeneralPurpose {

@@ -141,7 +141,12 @@ pub fn router(state: AppState) -> Router {
         //   - `frame-ancestors 'none'` is the modern X-Frame-Options.
         //   - `base-uri 'self'` + `form-action 'self'` close the standard
         //     CSP escape hatches.
-        .layer(SetResponseHeaderLayer::overriding(
+        //
+        // `if_not_present`, not `overriding`: a route that serves user/agent
+        // bytes sets the STRICTER `CSP: sandbox` itself (files::SANDBOX_CSP),
+        // and this baseline must not replace it with one that allows inline
+        // script. Every other response gets the baseline as before.
+        .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
                 "default-src 'self'; \

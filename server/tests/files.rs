@@ -1316,3 +1316,108 @@ async fn cross_company_rename_frame_drops_the_foreign_from_path() {
         "a same-company from is preserved"
     );
 }
+
+/// `GET /api/file/raw` for `name`, full body or a byte range, through the
+/// whole router (so the outermost security-header layers apply too).
+async fn raw_headers(env: &TestEnv, name: &str, body: &[u8], range: bool) -> axum::http::HeaderMap {
+    let target = env.work_dir.join(name);
+    std::fs::write(&target, body).unwrap();
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/file/raw?path={}", enc(&target)))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+    if range {
+        req = req.header(header::RANGE, "bytes=0-3");
+    }
+    let resp = env.app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    assert!(resp.status().is_success(), "{name}: {}", resp.status());
+    resp.headers().clone()
+}
+
+fn csp(h: &axum::http::HeaderMap) -> String {
+    h.get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
+/// An agent-written `.html` / `.svg` / xml opened through "Open raw" used to be
+/// an ACTIVE same-origin document: its script could read the owner's stored
+/// access key. Every such response must now be a sandboxed (opaque-origin,
+/// script-less) document, on both the full and the ranged path.
+#[tokio::test]
+async fn raw_active_content_is_served_as_a_sandboxed_document() {
+    let env = setup().await;
+    let script = b"<html><script>localStorage.getItem('supermux:access-key')</script></html>";
+    for (name, body) in [
+        ("report.html", &script[..]),
+        ("report.htm", &script[..]),
+        ("page.xhtml", &script[..]),
+        ("pic.svg", &b"<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>"[..]),
+        ("feed.xml", &b"<?xml version='1.0'?><x/>"[..]),
+        ("doc.xsl", &b"<?xml version='1.0'?><x/>"[..]),
+        ("noext", &script[..]),
+        ("blob.bin", &script[..]),
+    ] {
+        for range in [false, true] {
+            let h = raw_headers(&env, name, body, range).await;
+            let policy = csp(&h);
+            assert!(
+                policy.split(';').any(|d| d.trim() == "sandbox"),
+                "{name} (range={range}) must carry CSP sandbox, got {policy:?}"
+            );
+            assert!(!policy.contains("allow-scripts") && !policy.contains("allow-same-origin"));
+            assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff", "{name}");
+        }
+    }
+}
+
+/// Inert media keep rendering inline exactly as before: no sandbox on images,
+/// video, audio, plain text, and never on PDF (Chrome's viewer breaks under it).
+#[tokio::test]
+async fn raw_inert_media_are_not_sandboxed() {
+    let env = setup().await;
+    for name in ["a.png", "a.jpg", "a.gif", "a.webp", "a.mp4", "a.webm", "a.mp3", "a.txt", "a.pdf"] {
+        let h = raw_headers(&env, name, b"0123456789", false).await;
+        let policy = csp(&h);
+        assert!(!policy.contains("sandbox"), "{name} must not be sandboxed, got {policy:?}");
+    }
+}
+
+/// `/api/uploads` keeps forcing a download for active types and now also
+/// sandboxes them, so the same rule holds on every route that serves
+/// user/agent bytes.
+#[tokio::test]
+async fn uploaded_svg_is_a_sandboxed_download() {
+    let env = setup().await;
+    let svg = json!({ "name": "pic.svg", "data": base64_std(b"<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>") });
+    let resp = env.app.clone().oneshot(authed_json(Method::POST, "/api/upload", &svg)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "the upload route accepts an svg");
+    let url = json_body(resp).await["url"].as_str().unwrap().to_string();
+    let resp = env.app.clone().oneshot(authed(Method::GET, &url)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let h = resp.headers();
+    assert!(csp(h).split(';').any(|d| d.trim() == "sandbox"), "upload svg CSP: {:?}", csp(h));
+    assert_eq!(h.get(header::CONTENT_DISPOSITION).unwrap(), "attachment");
+}
+
+/// The connector catalog's mirrored icons come from an upstream registry and
+/// may be svg: opened directly, they must be inert too.
+#[tokio::test]
+async fn catalog_svg_icon_is_sandboxed_and_png_is_not() {
+    let env = setup().await;
+    for (id, bytes, sandboxed) in [
+        ("svg-icon-test", &b"<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>"[..], true),
+        ("png-icon-test", &[0x89, b'P', b'N', b'G', 0, 0][..], false),
+    ] {
+        let path = supermux_server::connectors::catalog::icon_path(&env.data_dir, id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let resp = env
+            .app
+            .clone()
+            .oneshot(authed(Method::GET, &format!("/api/connectors/catalog/icon/{id}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{id}");
+        let policy = csp(resp.headers());
+        assert_eq!(policy.split(';').any(|d| d.trim() == "sandbox"), sandboxed, "{id}: {policy:?}");
+    }
+}
