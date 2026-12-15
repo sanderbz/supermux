@@ -18,6 +18,7 @@
 
 import { create } from 'zustand'
 
+import { hasWindowToken } from '../env'
 import { authApi, verifyAccessKey } from '@/lib/api/auth'
 import {
   clearAccessKey,
@@ -43,7 +44,7 @@ function devOwnerEquivalent(): boolean {
 /** The owner short-circuit: a bearer already on `window` (set by a harness, a
  *  native bootstrap or a rotation, never by the server), or a dev bench. */
 export function isOwnerShell(): boolean {
-  if (typeof window !== 'undefined' && window._SUPERMUX_AUTH_TOKEN) return true
+  if (hasWindowToken()) return true
   return devOwnerEquivalent()
 }
 

@@ -73,13 +73,9 @@ describe('the bearer source with no token in the page', () => {
 })
 
 describe('no module reads the window global directly for a bearer', () => {
-  // The only places allowed to name it: env.ts (the accessor itself), the
-  // viewer store (owner short-circuit) and Settings (writes it on rotation).
-  const allowed = new Set([
-    'src/env.ts',
-    'src/stores/viewer-store.ts',
-    'src/routes/settings.tsx',
-  ])
+  // env.ts is the only module allowed to touch the global: everything else
+  // goes through authToken() / hasWindowToken() / setWindowToken().
+  const allowed = new Set(['src/env.ts'])
   const root = join(import.meta.dir, '../..')
   function walk(dir: string, out: string[]) {
     for (const name of readdirSync(dir)) {

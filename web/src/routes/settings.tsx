@@ -37,7 +37,7 @@ import {
   isNewerServedSha,
   isRealSha,
 } from '@/lib/version-guard'
-import { appVersion, authToken, baseUrl } from '@/env'
+import { appVersion, authToken, baseUrl, setWindowToken } from '@/env'
 import { storeAccessKey } from '@/lib/viewer'
 import { MISC, ONBOARDING } from '@/brand/copy'
 import {
@@ -224,7 +224,7 @@ function RegenerateTokenButton({ onRotated }: { onRotated: (token: string) => vo
         // The live page keeps working on `window`; the stored access key is
         // what the next load signs in with (the page itself never carries the
         // token), so it must follow the rotation or the next load asks again.
-        window._SUPERMUX_AUTH_TOKEN = res.token
+        setWindowToken(res.token)
         storeAccessKey(res.token)
         onRotated(res.token)
         // Drop the cached HTML shell + tell the SW the token
