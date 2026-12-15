@@ -27,6 +27,7 @@
 import { isOwnerPlane } from '@/lib/viewer'
 import { useViewer } from '@/stores/viewer-store'
 import { markCurrent, markWaiting } from '@/lib/sw-update'
+import { authToken } from '../env'
 
 /** How often the running bundle asks the server for its live build sha. Matches
  *  the SW `registration.update()` cadence in `lib/pwa.ts`; a plain conditional
@@ -103,10 +104,9 @@ export function isNewerServedSha(served: unknown, built: unknown): boolean {
 export async function fetchServedSha(): Promise<string | null> {
   try {
     const base = (window._SUPERMUX_BASE_URL ?? import.meta.env.BASE_URL).replace(/\/$/, '')
+    const token = authToken()
     const res = await fetch(`${base}/api/version`, {
-      headers: window._SUPERMUX_AUTH_TOKEN
-        ? { Authorization: `Bearer ${window._SUPERMUX_AUTH_TOKEN}` }
-        : {},
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
       // Must hit the network, never a cached copy — this is the freshness probe.
       cache: 'no-store',
     })

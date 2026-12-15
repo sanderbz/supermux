@@ -16,8 +16,9 @@ bash scripts/build.sh
 ```
 
 The server prints `supermux listening on http://127.0.0.1:8823` and writes
-an auth token to `~/.supermux/auth_token`. The web UI injects that token
-automatically when you open the URL on the same machine.
+an auth token to `~/.supermux/auth_token`. The web UI does not receive that
+token automatically: on first open it shows a sign-in screen, where you paste
+the token once as your access key; the browser remembers it after that.
 
 Open in your browser: **http://127.0.0.1:8823**
 

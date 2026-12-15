@@ -164,12 +164,12 @@ pub struct HumanAuthConfig {
     /// of truth for (a) which company a tunnel Host serves and (b) the exact
     /// Google redirect URI for that Host. A login on a Host not listed here is refused.
     pub company_hosts: Vec<CompanyHost>,
-    /// Optional allowlist of **trusted owner transports** — extra Hosts (beyond
-    /// loopback and `*.ts.net`, which are always trusted) that may receive the
-    /// spliced admin bearer when human-auth is enabled. Default empty. Matched
-    /// case-insensitively, port-stripped — the same style as
-    /// [`host_entry`](Self::host_entry). See
-    /// `static_assets::should_splice_admin_token` (fail-closed splice).
+    /// Optional allowlist of **trusted owner transports**: extra Hosts (beyond
+    /// loopback and `*.ts.net`) the connector-OAuth flow may name as its
+    /// callback address (`connectors::oauth_code::redirect_base`). It grants no
+    /// credential: the SPA shell never carries the owner bearer on any Host.
+    /// Default empty. Matched case-insensitively, port-stripped, the same style
+    /// as [`host_entry`](Self::host_entry).
     pub owner_hosts: Vec<String>,
     /// HMAC key that signs the session cookie (integrity pre-check before any DB
     /// hit). Generated + persisted mode 0600 in `data_dir` when human-auth is
@@ -220,11 +220,8 @@ impl HumanAuthConfig {
     }
 
     /// The human surface is live by EITHER path — Google OIDC ([`enabled`](Self::enabled))
-    /// OR the magic-link invite ([`invite_enabled`](Self::invite_enabled)). This is
-    /// the predicate the admin-token splice keys off: once ANY human surface is
-    /// live the box leaves "pre-P3a, splice everywhere" mode and the bearer is
-    /// restricted to trusted owner transports only (see
-    /// `static_assets::should_splice_admin_token`).
+    /// OR the magic-link invite ([`invite_enabled`](Self::invite_enabled)). Gates
+    /// whether session cookies are honoured at all.
     pub fn human_surface_active(&self) -> bool {
         self.enabled() || self.invite_enabled()
     }

@@ -5,17 +5,20 @@
 // fetch is in flight. `App.tsx` mounts `<ViewerBoundary>` above the routes to
 // enforce exactly that.
 //
-// THE OWNER PATH IS SYNCHRONOUS AND UNCHANGED. When the SPA shell carries the
-// spliced admin bearer (`window._SUPERMUX_AUTH_TOKEN` — a trusted owner
-// transport), or we are on a `?mock` / `/dev/*` bench, the INITIAL state is
-// already `{kind:'owner'}`: no fetch, no suspense, no extra frame, so every
-// existing e2e path and every owner load is byte-identical. Only a
-// token-less shell (a company / quick-tunnel host) pays for the `/auth/me`
-// round-trip — and that shell had no working app before this.
+// THE SERVER NEVER PUTS THE OWNER BEARER IN THE PAGE (any local process could
+// read it there). So every real load starts `pending` and asks `/auth/me`:
+//   • a stored access key (pasted into the login gate once, verified before it
+//     was stored) is checked as the bearer; accepted => owner;
+//   • otherwise the human-auth cookie, if any, decides (member / admin);
+//   • otherwise anon => the login gate.
+// `window._SUPERMUX_AUTH_TOKEN` is still honoured when something other than the
+// server sets it (the e2e harness, a native wrap's bootstrap script, a token
+// rotation in Settings), as is a `?mock` / `/dev/*` bench: the INITIAL state is
+// then already `{kind:'owner'}`, with no fetch.
 
 import { create } from 'zustand'
 
-import { authApi } from '@/lib/api/auth'
+import { authApi, verifyAccessKey } from '@/lib/api/auth'
 import {
   clearAccessKey,
   loginCapabilitiesFromMe,
@@ -37,7 +40,8 @@ function devOwnerEquivalent(): boolean {
   return window.location.pathname.startsWith('/dev/')
 }
 
-/** The owner short-circuit: a spliced bearer, or a dev bench. */
+/** The owner short-circuit: a bearer already on `window` (set by a harness, a
+ *  native bootstrap or a rotation, never by the server), or a dev bench. */
 export function isOwnerShell(): boolean {
   if (typeof window !== 'undefined' && window._SUPERMUX_AUTH_TOKEN) return true
   return devOwnerEquivalent()
@@ -80,10 +84,24 @@ export const useViewer = create<ViewerStore>()((set, get) => ({
       set({ viewer: { kind: 'owner' } })
       return
     }
-    // A pasted access key rides as the bearer; a colleague's cookie rides on its
-    // own (`credentials: 'same-origin'`).
+    // The owner's stored access key. It was verified when it was stored, so
+    // only an explicit refusal demotes it: an unreachable server (a restart, a
+    // flaky network) keeps the owner in the app, where the connection UI says
+    // what is going on, instead of throwing them back to the gate. A refused
+    // key (rotated elsewhere) is dropped so it stops riding on every request.
     const key = storedAccessKey()
-    const payload = await authApi.me(key || undefined)
+    if (key) {
+      const check = await verifyAccessKey(key)
+      if (check !== 'rejected') {
+        applyViewer({ kind: 'owner' })
+        set({ viewer: { kind: 'owner' } })
+        return
+      }
+      clearAccessKey()
+    }
+    // No (usable) key: a colleague's cookie rides on its own
+    // (`credentials: 'same-origin'`); nobody at all => anon, the gate.
+    const payload = await authApi.me()
     const next = viewerFromMe(payload)
     applyViewer(next)
     // The capabilities ride along with the identity: ONE round-trip answers both

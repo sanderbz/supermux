@@ -11,10 +11,12 @@
  * routes and above `<OnboardingHost>` (App.tsx), so nothing else can paint first.
  *
  * Two audiences, one screen:
- *   • the OWNER, reaching their own box on a host that (by design) never gets the
- *     spliced admin bearer — they paste their access key. It is VERIFIED against
- *     `/auth/me` before it is stored, so a wrong key can never be persisted into
- *     a half-broken session.
+ *   • the OWNER, on ANY host: the server never puts the owner bearer in the page
+ *     (any local process could read it there), so the owner pastes their access
+ *     key once per browser. It is VERIFIED against `/auth/me` before it is
+ *     stored, so a wrong key can never be persisted into a half-broken session.
+ *     The field says where the key lives, since an owner who used to be let in
+ *     automatically meets this screen once.
  *   • an INVITED colleague, who has no key at all — they open their invite link,
  *     which mints the session cookie server-side. That is the secondary line.
  *
@@ -159,13 +161,21 @@ export function LoginGate({ onAuthenticated, google = false }: LoginGateProps) {
               autoFocus={keyOpen}
               placeholder="Paste your access key"
               aria-invalid={error ? true : undefined}
-              aria-describedby={error ? 'supermux-access-key-error' : undefined}
+              aria-describedby={
+                error
+                  ? 'supermux-access-key-hint supermux-access-key-error'
+                  : 'supermux-access-key-hint'
+              }
               onChange={(e) => {
                 setKey(e.target.value)
                 if (error) setError(null)
               }}
               className="h-11 w-full rounded-lg border border-input bg-card px-3 text-base outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
             />
+            <p id="supermux-access-key-hint" className="text-sm text-muted-foreground">
+              Your access key is in <code className="font-mono text-[13px]">~/.supermux/auth_token</code> on
+              the server.
+            </p>
             {error && (
               <p
                 id="supermux-access-key-error"
@@ -192,7 +202,7 @@ export function LoginGate({ onAuthenticated, google = false }: LoginGateProps) {
         {/* The invited colleague's path. They have no key — the magic link IS
             their credential (`GET /auth/invite?token=…` mints the cookie). */}
         <p className="mt-6 text-center text-sm text-muted-foreground">
-          Got an invite link? Open it — it signs you in.
+          Got an invite link? Open it to sign in.
         </p>
       </div>
     </div>

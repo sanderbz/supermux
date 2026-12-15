@@ -107,7 +107,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::connectors::oauth_code::hook_router_for(state.clone()))
         // Embedded SPA — PUBLIC, no bearer layer. Merged
         // LAST: it owns `GET /` and a catch-all `.fallback` that serves hashed
-        // assets or the SPA shell (with `window._SUPERMUX_AUTH_TOKEN` injected). The
+        // assets or the SPA shell (runtime config injected, never a credential). The
         // fallback only fires for paths no other router claimed; `/api/*` and
         // `/ws/*` are explicitly denylisted inside it so a missing API route
         // still 404s as itself rather than silently returning HTML.
@@ -131,12 +131,12 @@ pub fn router(state: AppState) -> Router {
         //     which CSP3's `'unsafe-inline'` allows but a nonce does not.
         //   - `script-src 'self' 'unsafe-inline'` is REQUIRED because the
         //     SPA shell carries a server-spliced `<script>` setting
-        //     `window._SUPERMUX_AUTH_TOKEN` / `_VERSION` / `_HOME_DIR` /
-        //     `_PROJECT_DIR` (see static_assets::splice_runtime_config).
+        //     `window._SUPERMUX_VERSION` / `_HOME_DIR` / `_PROJECT_DIR`
+        //     (see static_assets::inject_runtime_config).
         //     A nonce would be cleaner but requires per-request HTML rewrite
-        //     AND per-request CSP — out of scope for this baseline. The
-        //     spliced token is JSON-encoded by `json_encode_for_script`, so
-        //     the inline payload is constant-shape and trusted.
+        //     AND per-request CSP, out of scope for this baseline. The
+        //     spliced values are JSON-encoded by `json_string`, so the
+        //     inline payload is constant-shape and trusted.
         //   - `connect-src 'self' ws: wss:` covers fetch + the WS pty stream.
         //   - `frame-ancestors 'none'` is the modern X-Frame-Options.
         //   - `base-uri 'self'` + `form-action 'self'` close the standard

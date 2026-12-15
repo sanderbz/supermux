@@ -2,7 +2,8 @@
 //!
 //! These guard the path the Playwright e2e suites missed (they ran against the
 //! Vite dev server, never the embedded binary): the release binary MUST serve
-//! the SPA at `GET /` with `window._SUPERMUX_AUTH_TOKEN` injected, fall back to the
+//! the SPA at `GET /` with its runtime config injected (and NEVER the owner
+//! bearer: the owner signs in through the web app's access-key gate), fall back to the
 //! SPA shell for client-side routes, and still 404 unknown `/api/*` routes
 //! rather than silently returning HTML.
 
@@ -49,7 +50,7 @@ async fn body_string(resp: axum::response::Response) -> String {
 }
 
 #[tokio::test]
-async fn root_serves_spa_with_injected_token() {
+async fn root_serves_spa_with_runtime_config_but_no_token() {
     let (app, dir) = test_app().await;
     let resp = app
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -66,11 +67,11 @@ async fn root_serves_spa_with_injected_token() {
 
     let html = body_string(resp).await;
     assert!(html.contains("<div id=\"root\">"), "served HTML must be the SPA shell");
-    // R4-01: the SPA reads `window._SUPERMUX_AUTH_TOKEN`; if it is not injected,
-    // every HTTP call 401s and every WS first-frame auth fails.
+    // The page is public (no bearer layer), so it must never carry the owner
+    // bearer. It used to, and any local process could read it from here.
     assert!(
-        html.contains(&format!("window._SUPERMUX_AUTH_TOKEN=\"{TOKEN}\"")),
-        "GET / must inject the auth token; got:\n{html}"
+        !html.contains(TOKEN) && !html.contains("_SUPERMUX_AUTH_TOKEN"),
+        "GET / must not carry the owner bearer; got:\n{html}"
     );
     // The server deliberately does NOT inject `window._SUPERMUX_BASE_URL`: the
     // server-served SPA is same-origin with its own API, so it must use relative
@@ -253,7 +254,7 @@ async fn fonts_are_not_recompressed() {
 
 #[tokio::test]
 async fn root_is_public_no_auth_required() {
-    // The SPA shell is public (no bearer) — it is what bootstraps the token.
+    // The SPA shell is public (no bearer): it is what shows the sign-in gate.
     let (app, dir) = test_app().await;
     let resp = app
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -336,5 +337,58 @@ async fn api_json_is_compressed_on_the_wire() {
     );
     assert!(br.len() < plain.len(), "brotli must shrink the wire too");
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The owner's way in once the page stopped carrying the bearer, on a box with
+/// NO human-auth surface, reached the way a reverse proxy forwards
+/// it (Host `owner.example`) and on plain loopback:
+///   1. the shell loads and carries no token;
+///   2. `/auth/me` without credentials says `authenticated:false` (the SPA then
+///      shows the login gate);
+///   3. `/auth/me` with the pasted owner bearer says `authenticated:true` as the
+///      owner (the gate's verify step, before it stores the key);
+///   4. the protected API accepts that bearer, both as a header and as the
+///      `?_token=` fallback the SSE stream uses, and refuses without it.
+#[tokio::test]
+async fn owner_signs_in_with_the_bearer_when_human_auth_is_off() {
+    let (app, dir) = test_app().await;
+    async fn send(app: &axum::Router, uri: &str, host: &str, bearer: Option<&str>) -> (StatusCode, String) {
+        let mut req = Request::builder().uri(uri).header(header::HOST, host);
+        if let Some(b) = bearer {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {b}"));
+        }
+        let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = resp.status();
+        (status, body_string(resp).await)
+    }
+    for host in ["owner.example", "127.0.0.1:8824"] {
+        let (status, html) = send(&app, "/", host, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains(TOKEN), "{host}: shell must not carry the bearer");
+
+        let (status, body) = send(&app, "/auth/me", host, None).await;
+        assert_eq!(status, StatusCode::OK, "{host}: /auth/me is mounted with human auth off");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["authenticated"], serde_json::json!(false), "{host}: anonymous => gate");
+
+        let (_, body) = send(&app, "/auth/me", host, Some("not-the-owner-bearer")).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["authenticated"], serde_json::json!(false), "{host}: a wrong key is rejected");
+
+        let (status, body) = send(&app, "/auth/me", host, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["authenticated"], serde_json::json!(true), "{host}: owner bearer accepted");
+        assert_eq!(v["identity"]["role"], serde_json::json!("owner"));
+        assert!(v["identity"]["company_id"].is_null(), "owner is company-unscoped");
+
+        let (status, _) = send(&app, "/api/kbd-groups", host, Some(TOKEN)).await;
+        assert_eq!(status, StatusCode::OK, "{host}: protected API accepts the bearer");
+        let (status, _) = send(&app, &format!("/api/kbd-groups?_token={TOKEN}"), host, None).await;
+        assert_eq!(status, StatusCode::OK, "{host}: the ?_token= fallback (SSE) works");
+        let (status, _) = send(&app, "/api/kbd-groups", host, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}: no bearer, no API");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
