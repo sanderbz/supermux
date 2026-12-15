@@ -601,8 +601,10 @@ async fn get_raw(
         return Err(AppError::BadRequest("path is a directory".into()));
     }
     let total = stat.size;
-    let etag = range::etag(stat.modified, total);
     let mime = mime_for(&abs);
+    // The validator covers the type (see `range::etag`), so a type change can
+    // never be answered 304.
+    let etag = range::etag(stat.modified, total, &mime);
 
     // Conditional GET.
     if let Some(inm) = header_str(&headers, header::IF_NONE_MATCH) {

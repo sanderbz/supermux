@@ -1499,3 +1499,55 @@ async fn raw_304_of_a_pdf_stays_unsandboxed() {
     assert!(!has_sandbox(&h), "a PDF 304 must not be sandboxed, got {:?}", csp(&h));
     assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
 }
+
+/// The type-swap bypass: an agent opens-raw an .html (cached, sandboxed), then
+/// repoints the same path at a .txt of identical size and mtime. With an
+/// ETag of only mtime+size the old validator still matched, the server said
+/// 304 text/plain, no sandbox was sent, and the browser merged the baseline
+/// CSP into its cached HTML. The validator now covers the type, so a type
+/// change can never revalidate: it is a fresh 200 with the new body.
+#[tokio::test]
+async fn raw_type_swap_behind_a_symlink_never_revalidates_as_304() {
+    let env = setup().await;
+    let html = env.work_dir.join("a.html");
+    let txt = env.work_dir.join("b.txt");
+    std::fs::write(&html, b"<script>x</script>").unwrap();
+    std::fs::write(&txt, b"plain text 1234567").unwrap();
+    assert_eq!(std::fs::metadata(&html).unwrap().len(), std::fs::metadata(&txt).unwrap().len());
+    let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for p in [&html, &txt] {
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+    let link = env.work_dir.join("view");
+    std::os::unix::fs::symlink(&html, &link).unwrap();
+    let uri = format!("/api/file/raw?path={}", enc(&link));
+
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(has_sandbox(&h), "the html is sandboxed");
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&txt, &link).unwrap();
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+    assert_eq!(st, StatusCode::OK, "a type change must not revalidate as 304 (got {st}, {h:?})");
+    assert_ne!(h.get(header::ETAG).unwrap().to_str().unwrap(), etag, "the validator changed");
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+}
+
+/// A stable file still revalidates: html 304 stays sandboxed, pdf 304 does not.
+#[tokio::test]
+async fn raw_stable_files_still_revalidate_with_the_right_headers() {
+    let env = setup().await;
+    for (name, body, sandboxed) in [("s.html", &b"<script>1</script>"[..], true), ("s.pdf", &b"%PDF-1.4"[..], false)] {
+        let p = env.work_dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        let uri = format!("/api/file/raw?path={}", enc(&p));
+        let (_, h) = raw_req(&env, Method::GET, &uri, &[]).await;
+        let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED, "{name}");
+        assert_eq!(has_sandbox(&h), sandboxed, "{name}: {:?}", csp(&h));
+        assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    }
+}
