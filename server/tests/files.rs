@@ -1421,3 +1421,81 @@ async fn catalog_svg_icon_is_sandboxed_and_png_is_not() {
         assert_eq!(policy.split(';').any(|d| d.trim() == "sandbox"), sandboxed, "{id}: {policy:?}");
     }
 }
+
+fn has_sandbox(h: &axum::http::HeaderMap) -> bool {
+    csp(h).split(';').any(|d| d.trim() == "sandbox")
+}
+
+/// Raw request helper returning (status, headers) for any method/headers.
+async fn raw_req(env: &TestEnv, method: Method, uri: &str, extra: &[(header::HeaderName, &str)]) -> (StatusCode, axum::http::HeaderMap) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+    for (k, v) in extra {
+        req = req.header(k, *v);
+    }
+    let resp = env.app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    (resp.status(), resp.headers().clone())
+}
+
+/// The 304 bypass: a conditional GET answered 304 without the sandbox, the
+/// browser merged the baseline CSP into its cached copy, and a reload ran the
+/// script. EVERY response from these routes must now carry nosniff, and the
+/// sandbox unless it is a success for an inert type: 304, 416, HEAD and
+/// errors included.
+#[tokio::test]
+async fn raw_every_status_of_an_active_file_carries_the_sandbox() {
+    let env = setup().await;
+    let target = env.work_dir.join("report.html");
+    std::fs::write(&target, b"<script>1</script>").unwrap();
+    let uri = format!("/api/file/raw?path={}", enc(&target));
+
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(has_sandbox(&h), "304 must keep the sandbox, got {:?}", csp(&h));
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::RANGE, "bytes=9999-")]).await;
+    assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert!(has_sandbox(&h), "416 must carry the sandbox, got {:?}", csp(&h));
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+
+    let (st, h) = raw_req(&env, Method::HEAD, &uri, &[]).await;
+    assert!(st.is_success(), "HEAD: {st}");
+    assert!(has_sandbox(&h), "HEAD must carry the sandbox");
+
+    let missing = format!("/api/file/raw?path={}", enc(&env.work_dir.join("nope.html")));
+    let (st, h) = raw_req(&env, Method::GET, &missing, &[]).await;
+    assert!(st.is_client_error(), "missing file: {st}");
+    assert!(has_sandbox(&h), "an error response must carry the sandbox too");
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+
+    let (st, h) = raw_req(&env, Method::GET, "/api/uploads/does-not-exist.svg", &[]).await;
+    assert!(st.is_client_error());
+    assert!(has_sandbox(&h), "uploads error response must carry the sandbox");
+    let (st, h) = raw_req(&env, Method::GET, "/api/connectors/catalog/icon/no-such-icon", &[]).await;
+    assert!(st.is_client_error());
+    assert!(has_sandbox(&h), "catalog icon error response must carry the sandbox");
+}
+
+/// A 304 for an inert type must not gain the sandbox: the browser merges the
+/// 304's headers into its cached copy, and a sandboxed PDF breaks Chrome's
+/// viewer. The 304 states the same Content-Type as the 200 it revalidates.
+#[tokio::test]
+async fn raw_304_of_a_pdf_stays_unsandboxed() {
+    let env = setup().await;
+    let target = env.work_dir.join("doc.pdf");
+    std::fs::write(&target, b"%PDF-1.4").unwrap();
+    let uri = format!("/api/file/raw?path={}", enc(&target));
+    let (_, h) = raw_req(&env, Method::GET, &uri, &[]).await;
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(!has_sandbox(&h), "a PDF 304 must not be sandboxed, got {:?}", csp(&h));
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+}

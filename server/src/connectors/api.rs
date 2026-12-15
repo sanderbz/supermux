@@ -251,20 +251,17 @@ pub async fn catalog_icon(
         .await
         .map_err(|_| AppError::NotFound(format!("icon for '{id}'")))?;
     let ctype = sniff_image_type(&bytes);
-    // The bytes come from an upstream catalog, and an svg is an active
-    // document when opened directly: same sandbox rule as /api/file/raw.
-    let mut resp = (
+    // The bytes come from an upstream catalog and an svg is an active
+    // document when opened directly: the route's `files::content_safety_mw`
+    // layer sandboxes it, the same rule as /api/file/raw.
+    Ok((
         [
             (axum::http::header::CONTENT_TYPE, ctype),
             (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         bytes,
     )
-        .into_response();
-    for (name, value) in crate::files::content_safety_headers(ctype) {
-        resp.headers_mut().insert(name, axum::http::HeaderValue::from_static(value));
-    }
-    Ok(resp)
+        .into_response())
 }
 
 /// Cheap magic-byte sniff so a mirrored icon serves with a plausible type.
