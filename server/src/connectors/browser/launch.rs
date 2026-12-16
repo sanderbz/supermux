@@ -546,11 +546,27 @@ fn cdp_pipe_pair() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
         BrowserError::Launch(format!("CDP pipe {what}: {}", std::io::Error::last_os_error()))
     };
     let mut fds = [0 as libc::c_int; 2];
+    // Close-on-exec from birth where the platform can (Linux `pipe2`), else set at
+    // once: a child the server spawns on another thread (tmux, holders, sessions)
+    // must never inherit an end of Chrome's control pipe, or it could drive Chrome
+    // (its input) or keep its output open so Chrome's exit goes unnoticed.
+    #[cfg(target_os = "linux")]
     // SAFETY: `fds` is a valid 2-int buffer; on success both are new fds we own.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: as above.
+    let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if made != 0 {
         return Err(err("pipe"));
     }
     let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(target_os = "linux"))]
+    for fd in [&r, &w] {
+        // SAFETY: a valid fd we own; only the descriptor flags change.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(err("fcntl"));
+        }
+    }
     let lift = |fd: OwnedFd| -> Result<OwnedFd> {
         // SAFETY: F_DUPFD_CLOEXEC returns a new fd we own (or -1).
         let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };

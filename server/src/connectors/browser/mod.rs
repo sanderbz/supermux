@@ -1381,13 +1381,6 @@ mod tests {
         assert!(!pid_alive(pid), "LEAK: chrome pid {pid} still alive after shutdown");
     }
 
-    /// REAL-CHROME end-to-end leak test (spec §13; this box has had chrome/rig
-    /// leaks, so the persistent-shell service must prove clean teardown). Ignored
-    /// by default — it spawns the pinned `chrome-headless-shell`. Run on a box that
-    /// has it with: `cargo test -- --ignored real_chrome`. Proves the whole Phase-1
-    /// contract against a live browser: one shell backs many isolated contexts, the
-    /// lock flips + restores, and `shutdown()` leaves NO orphan process and removes
-    /// the temporary user-data-dir.
     /// **No DevTools port.** The server's Chrome runs outside any jail; a CDP
     /// port (even on loopback) let any local process drive it and read local
     /// files. CDP now rides a pipe, so no process in Chrome's group may hold a
@@ -1456,6 +1449,13 @@ mod tests {
         svc.shutdown().await;
     }
 
+    /// REAL-CHROME end-to-end leak test (spec §13; this box has had chrome/rig
+    /// leaks, so the persistent-shell service must prove clean teardown). Ignored
+    /// by default — it spawns the pinned `chrome-headless-shell`. Run on a box that
+    /// has it with: `cargo test -- --ignored real_chrome`. Proves the whole Phase-1
+    /// contract against a live browser: one shell backs many isolated contexts, the
+    /// lock flips + restores, and `shutdown()` leaves NO orphan process and removes
+    /// the temporary user-data-dir.
     #[tokio::test]
     #[ignore = "spawns a real chrome-headless-shell; run with --ignored on a box that has the pinned binary"]
     async fn real_chrome_spawns_shares_and_tears_down_without_leak() {

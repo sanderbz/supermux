@@ -1526,8 +1526,10 @@ fn mime_for(p: &Path) -> String {
 /// The CSP that turns a served file into an INERT document: an opaque origin
 /// with no scripts, forms, popups or plugins (no `allow-*` tokens at all). It
 /// only matters when the file is opened as a top-level document ("Open raw");
-/// as an `<img>` / `<video>` subresource a response CSP is ignored.
-pub(crate) const SANDBOX_CSP: &str = "sandbox";
+/// as an `<img>` / `<video>` subresource a response CSP is ignored. It replaces
+/// the baseline policy, so it repeats the baseline's `frame-ancestors 'none'`:
+/// nobody may frame the inert document either.
+pub(crate) const SANDBOX_CSP: &str = "sandbox; frame-ancestors 'none'";
 
 /// Types that are inert when the browser opens them as a document and so keep
 /// rendering exactly as before: raster images, audio, video, plain text and

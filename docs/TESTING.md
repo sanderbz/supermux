@@ -43,7 +43,9 @@ the full reference. Once it's up, open
 `https://<your-host>.<your-tailnet>.ts.net` from any device on the tailnet
 (laptop, phone, tablet).
 
-The auth token is fetched server-side; you don't type anything.
+The first visit asks for your access key, once per browser: it is in
+`~/.supermux/auth_token` on the server (`pbcopy < ~/.supermux/auth_token` on a Mac,
+then paste; on a phone via Universal Clipboard or AirDrop).
 
 ---
 

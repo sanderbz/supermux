@@ -39,6 +39,8 @@ import * as React from 'react'
 import { Logo } from '@/components/logo'
 import { googleLoginUrl, verifyAccessKey } from '@/lib/api/auth'
 import { storeAccessKey } from '@/lib/viewer'
+import { setWindowToken } from '@/env'
+import { useViewer } from '@/stores/viewer-store'
 
 export interface LoginGateProps {
   /** Called with the verified key once the server has accepted it. Defaults to a
@@ -71,16 +73,19 @@ export function LoginGate({ onAuthenticated, google = false }: LoginGateProps) {
     setError(null)
     const result = await verifyAccessKey(candidate)
     if (result === 'ok') {
-      // Honest about the ONE way this can half-succeed: the key works, but
-      // private-mode storage refused to keep it, so the next load asks again.
+      // The ONE way this can half-succeed: the key works, but private-mode
+      // storage refuses to keep it; then this page carries on with it in memory
+      // and the next load asks again.
       const kept = storeAccessKey(candidate)
-      if (!kept) {
-        setError("Signed in, but this browser wouldn't remember the key.")
-      }
       if (onAuthenticated) {
         onAuthenticated(candidate)
-      } else {
+      } else if (kept) {
         window.location.reload()
+      } else {
+        // Storage refused (private mode): a reload would only bring the gate
+        // back. Keep the key for this page instead and carry on without one.
+        setWindowToken(candidate)
+        useViewer.getState().adopt({ kind: 'owner' })
       }
       return
     }
