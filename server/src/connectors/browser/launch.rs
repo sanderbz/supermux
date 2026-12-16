@@ -10,7 +10,7 @@
 //! LD_LIBRARY_PATH=<chromelibs> <chromium> \
 //!   --headless=new --disable-blink-features=AutomationControlled \
 //!   --user-agent=<pinned real-Chrome UA> \
-//!   --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 \
+//!   --remote-debugging-pipe \
 //!   --no-sandbox --no-zygote --disable-gpu --disable-dev-shm-usage \
 //!   --user-data-dir=<profile> --window-size=1366,900 about:blank
 //! ```
@@ -38,12 +38,13 @@
 //!   brand spoof (no "Google Chrome" brand on a Chromium build, no Linux UA on
 //!   a Mac). If the version cannot be read, no UA is forced at all and the
 //!   binary's native UA stands.
-//! * `--remote-debugging-port=0` lets the kernel pick a free port and Chrome
-//!   writes it to `<user-data-dir>/DevToolsActivePort`. That is race-free,
-//!   unlike "bind :0, read the port, drop the listener, hand it to Chrome".
-//!   The browser-level WebSocket URL is then read from `GET /json/version`.
-//! * The debugging port is bound to `127.0.0.1` and is a full RCE surface —
-//!   it is NEVER exposed; the Rust server terminates the CDP socket itself.
+//! * **`--remote-debugging-pipe`, never a port.** Chrome speaks CDP on fds 3
+//!   (its input) and 4 (its output), which this process wires to two pipes
+//!   before exec. CDP is a full RCE and local-file-read surface, and Chrome
+//!   runs outside any jail: a debugging PORT, even on `127.0.0.1`, is open to
+//!   every local process (a company session with no browser grant included).
+//!   The pipe ends exist only in this process and the Chrome child, and Chrome
+//!   has no listening socket at all.
 //!
 //! # Leak safety
 //!
@@ -65,13 +66,13 @@
 //!    `--user-data-dir` is profile corruption (v1 spec §8.6).
 
 use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use super::error::{BrowserError, Result};
 
@@ -280,13 +281,10 @@ const OWNER_LOCK: &str = "owner.lock";
 /// (`extract/lib/...`) does not exist here and is deliberately NOT included.
 const DEFAULT_CHROMELIBS_REL: &str = ".local/chromelibs/extract/usr/lib/x86_64-linux-gnu";
 
-/// How long we wait for Chrome to write `DevToolsActivePort` before declaring
-/// the launch failed. The spike measured CDP up in **165 ms**; 20s is a very
-/// generous ceiling for a cold page-cache / loaded box.
-const DEVTOOLS_PORT_BUDGET: Duration = Duration::from_secs(20);
-
-/// Poll interval while waiting for `DevToolsActivePort`.
-const DEVTOOLS_PORT_POLL: Duration = Duration::from_millis(25);
+/// How long we wait for Chrome's first CDP answer over the pipe before
+/// declaring the launch failed. The spike measured CDP up in **165 ms**; 20s
+/// is a very generous ceiling for a cold page-cache / loaded box.
+pub(super) const CDP_READY_BUDGET: Duration = Duration::from_secs(20);
 
 /// How long a graceful `SIGTERM` gets before we escalate to `SIGKILL`.
 /// The spike measured a clean CDP `Browser.close` exit in **81–101 ms**.
@@ -343,9 +341,8 @@ pub fn launch_args(user_data_dir: &Path, width: u32, height: u32, user_agent: Op
         "--headless=new".to_string(),
         // `navigator.webdriver === false` without any init-script patching.
         "--disable-blink-features=AutomationControlled".to_string(),
-        // Kernel-assigned port; discovered via DevToolsActivePort. Loopback only.
-        "--remote-debugging-port=0".to_string(),
-        "--remote-debugging-address=127.0.0.1".to_string(),
+        // CDP over fds 3/4 (wired in `ChromeProcess::launch`); no TCP listener.
+        "--remote-debugging-pipe".to_string(),
         // No user namespaces on this host, and no zygote (the zygote reparents
         // renderers, which makes group-kill accounting fuzzier).
         "--no-sandbox".to_string(),
@@ -532,21 +529,61 @@ pub struct ChromeProcess {
     /// Single-writer claim on a durable profile; `None` for ephemeral. Released
     /// by `Drop`, so every teardown path frees it.
     _owner_lock: Option<ProfileLock>,
-    /// The DevTools port Chrome actually bound (loopback).
-    port: u16,
-    /// The browser-level CDP WebSocket URL from `GET /json/version`.
-    ws_url: String,
+    /// Our ends of the CDP pipe: Chrome's output (its fd 4) and Chrome's
+    /// input (its fd 3). Taken once by [`take_cdp_pipe`](Self::take_cdp_pipe).
+    cdp_pipe: Option<(tokio::net::unix::pipe::Receiver, tokio::net::unix::pipe::Sender)>,
     /// Kept so we can `wait()` the child and not leave a zombie. `None` after
     /// the child has been reaped.
     child: Option<Child>,
 }
 
+/// One pipe, `(read end, write end)`, both close-on-exec and both moved to fd
+/// numbers >= 10, so wiring them onto 3/4 in the child can never overwrite
+/// the other end, and no other child process ever inherits them.
+fn cdp_pipe_pair() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let err = |what: &str| {
+        BrowserError::Launch(format!("CDP pipe {what}: {}", std::io::Error::last_os_error()))
+    };
+    let mut fds = [0 as libc::c_int; 2];
+    // Close-on-exec from birth where the platform can (Linux `pipe2`), else set at
+    // once: a child the server spawns on another thread (tmux, holders, sessions)
+    // must never inherit an end of Chrome's control pipe, or it could drive Chrome
+    // (its input) or keep its output open so Chrome's exit goes unnoticed.
+    #[cfg(target_os = "linux")]
+    // SAFETY: `fds` is a valid 2-int buffer; on success both are new fds we own.
+    let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: as above.
+    let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if made != 0 {
+        return Err(err("pipe"));
+    }
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(target_os = "linux"))]
+    for fd in [&r, &w] {
+        // SAFETY: a valid fd we own; only the descriptor flags change.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(err("fcntl"));
+        }
+    }
+    let lift = |fd: OwnedFd| -> Result<OwnedFd> {
+        // SAFETY: F_DUPFD_CLOEXEC returns a new fd we own (or -1).
+        let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+        if n < 0 {
+            return Err(err("fcntl"));
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(n) })
+    };
+    Ok((lift(r)?, lift(w)?))
+}
+
 impl ChromeProcess {
-    /// Spawn Chrome with the pinned recipe and wait until CDP answers.
+    /// Spawn Chrome with the pinned recipe, its CDP pipe wired to fds 3/4.
     ///
-    /// On ANY failure after the spawn (port timeout, `/json/version` refusal)
-    /// the partially-started process is killed and the profile removed before
-    /// the error is returned — a failed launch never leaks either.
+    /// Readiness is the caller's first CDP answer over the pipe
+    /// ([`CDP_READY_BUDGET`]). On ANY failure the process is killed and the
+    /// profile removed by `Drop`: a failed launch never leaks either.
     pub async fn launch(
         executable: &Path,
         ld_library_path: Option<&str>,
@@ -563,14 +600,6 @@ impl ChromeProcess {
         // Taken BEFORE the spawn: a second instance must be refused without ever
         // pointing a Chrome at a profile someone else is writing.
         let owner_lock = ProfileLock::take(&user_data_dir, durable)?;
-        // **Clear the previous run's port file.** `await_devtools_port` polls for
-        // this file, and on a DURABLE profile the last run left one behind with a
-        // dead port — so without this the very first launch on an existing
-        // profile "succeeds" instantly against a port nothing is listening on and
-        // fails at `/json/version`. (Measured: exactly that, on run #2 of the
-        // persistence test.) An ephemeral profile never has one; removing it is a
-        // harmless no-op there.
-        let _ = std::fs::remove_file(user_data_dir.join("DevToolsActivePort"));
 
         let ua = ensure_identity(executable, ld_library_path)
             .await
@@ -589,101 +618,53 @@ impl ChromeProcess {
         if let Some(ld) = ld_library_path {
             cmd.env("LD_LIBRARY_PATH", ld);
         }
+        // The CDP pipe. Chrome reads commands on fd 3 and writes on fd 4.
+        let (chrome_in, our_out) = cdp_pipe_pair()?; // we write, Chrome reads
+        let (our_in, chrome_out) = cdp_pipe_pair()?; // Chrome writes, we read
+        let (fd3, fd4) = (chrome_in.as_raw_fd(), chrome_out.as_raw_fd());
+        // SAFETY: only async-signal-safe calls (dup2) between fork and exec.
+        // Both sources are >= 10 (see `cdp_pipe_pair`), so neither dup2 can
+        // clobber the other, and dup2 clears close-on-exec on 3 and 4 only.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(fd3, 3) < 0 || libc::dup2(fd4, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
 
         let child = cmd
             .spawn()
             .map_err(|e| BrowserError::Launch(format!("spawn {}: {e}", executable.display())))?;
+        // Chrome holds its own copies now; ours must close so EOF means "Chrome
+        // is gone".
+        drop((chrome_in, chrome_out));
+        let pipe_err = |e: std::io::Error| BrowserError::Launch(format!("CDP pipe: {e}"));
+        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(our_in).map_err(pipe_err)?;
+        let writer = tokio::net::unix::pipe::Sender::from_owned_fd(our_out).map_err(pipe_err)?;
         let pid = child.id().ok_or_else(|| {
             BrowserError::Launch("chrome exited before a pid could be read".to_string())
         })?;
 
         // From here on `me` owns the teardown, so every `?` below is leak-safe.
-        let mut me = Self {
+        let me = Self {
             pid,
             user_data_dir,
             durable,
             _owner_lock: owner_lock,
-            port: 0,
-            ws_url: String::new(),
+            cdp_pipe: Some((reader, writer)),
             child: Some(child),
         };
-        let started = Instant::now();
-        me.port = me.await_devtools_port().await?;
-        me.ws_url = me.fetch_ws_url().await?;
-        info!(
-            pid = me.pid,
-            port = me.port,
-            durable = me.durable,
-            ms = started.elapsed().as_millis() as u64,
-            "browser: chrome up"
-        );
+        info!(pid = me.pid, durable = me.durable, "browser: chrome spawned (CDP over pipe)");
         Ok(me)
     }
 
-    /// Poll `<user-data-dir>/DevToolsActivePort` until Chrome writes it.
-    async fn await_devtools_port(&mut self) -> Result<u16> {
-        let path = self.user_data_dir.join("DevToolsActivePort");
-        let deadline = Instant::now() + DEVTOOLS_PORT_BUDGET;
-        loop {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Some(first) = text.lines().next() {
-                    if let Ok(port) = first.trim().parse::<u16>() {
-                        if port != 0 {
-                            return Ok(port);
-                        }
-                    }
-                }
-            }
-            // Chrome died on us? Surface that instead of timing out.
-            if let Some(child) = self.child.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    return Err(BrowserError::Launch(format!(
-                        "chrome exited during startup with {status}"
-                    )));
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(BrowserError::Launch(format!(
-                    "chrome did not write {} within {:?}",
-                    path.display(),
-                    DEVTOOLS_PORT_BUDGET
-                )));
-            }
-            sleep(DEVTOOLS_PORT_POLL).await;
-        }
-    }
-
-    /// `GET http://127.0.0.1:<port>/json/version` → `webSocketDebuggerUrl`.
-    async fn fetch_ws_url(&self) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Version {
-            #[serde(rename = "webSocketDebuggerUrl")]
-            ws: String,
-            #[serde(rename = "Browser")]
-            browser: Option<String>,
-        }
-        let url = format!("http://127.0.0.1:{}/json/version", self.port);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            // Never route CDP discovery through a corporate/system proxy.
-            .no_proxy()
-            .build()
-            .map_err(|e| BrowserError::Launch(format!("http client: {e}")))?;
-        let v: Version = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| BrowserError::Launch(format!("GET {url}: {e}")))?
-            .json()
-            .await
-            .map_err(|e| BrowserError::Launch(format!("decode {url}: {e}")))?;
-        debug!(browser = ?v.browser, "browser: /json/version");
-        Ok(v.ws)
-    }
-
-    /// The browser-level CDP WebSocket URL (`ws://127.0.0.1:<port>/devtools/...`).
-    pub fn ws_url(&self) -> &str {
-        &self.ws_url
+    /// Our ends of the CDP pipe, `(read, write)`. `None` after the first take.
+    pub fn take_cdp_pipe(
+        &mut self,
+    ) -> Option<(tokio::net::unix::pipe::Receiver, tokio::net::unix::pipe::Sender)> {
+        self.cdp_pipe.take()
     }
 
     /// PID (and process-group id) of the browser process.
@@ -835,8 +816,7 @@ mod tests {
         for expected in [
             "--headless=new",
             "--disable-blink-features=AutomationControlled",
-            "--remote-debugging-port=0",
-            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-pipe",
             "--no-sandbox",
             "--no-zygote",
             "--disable-gpu",
@@ -989,15 +969,17 @@ mod tests {
         );
     }
 
+    /// CDP is an RCE and local-file-read surface and Chrome runs unjailed:
+    /// it must never listen on a port, not even on loopback, where every local
+    /// process could reach it. The pipe is the only transport.
     #[test]
-    fn debugging_port_is_loopback_only() {
-        let args = launch_args(Path::new("/tmp/x"), 800, 600, None);
-        assert!(args
-            .iter()
-            .any(|a| a == "--remote-debugging-address=127.0.0.1"));
+    fn cdp_is_a_pipe_and_never_a_port() {
+        let args = launch_args(Path::new("/tmp/x"), 800, 600, Some("UA"));
+        assert!(args.iter().any(|a| a == "--remote-debugging-pipe"), "{args:?}");
         assert!(
-            !args.iter().any(|a| a.contains("0.0.0.0")),
-            "the CDP port is an RCE surface and must never leave loopback"
+            !args.iter().any(|a| a.starts_with("--remote-debugging-port")
+                || a.starts_with("--remote-debugging-address")),
+            "no debugging port flag at all: {args:?}"
         );
     }
 

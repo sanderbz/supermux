@@ -64,9 +64,21 @@ pub fn parse_range(header: &str, total: u64) -> Option<ByteRange> {
     Some(range)
 }
 
-/// The weak-ish validator `"{mtime}-{size}"` used for `ETag`/`If-None-Match`.
-pub fn etag(mtime: i64, size: u64) -> String {
-    format!("\"{mtime}-{size}\"")
+/// The validator `"{mtime}-{size}-{mime}"` used for `ETag`/`If-None-Match`.
+///
+/// The type is part of it on purpose: the safety headers of a raw file
+/// (`files::content_safety_mw`) depend on its type, and a browser merges a
+/// 304's headers into its cached copy. Without the type, repointing a path
+/// from an .html to a same-size, same-mtime .txt revalidated as a 304
+/// text/plain, which carried no sandbox and un-sandboxed the cached HTML.
+/// With it, a type change is always a fresh 200. Non-token characters are
+/// dropped so the value is always a valid quoted ETag.
+pub fn etag(mtime: i64, size: u64, mime: &str) -> String {
+    let mime: String = mime
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && *c != '"' && *c != '\\')
+        .collect();
+    format!("\"{mtime}-{size}-{mime}\"")
 }
 
 #[cfg(test)]
@@ -104,6 +116,13 @@ mod tests {
 
     #[test]
     fn etag_format() {
-        assert_eq!(etag(1700000000, 42), "\"1700000000-42\"");
+        assert_eq!(etag(1700000000, 42, "text/html"), "\"1700000000-42-text/html\"");
+    }
+
+    #[test]
+    fn etag_differs_by_type_and_stays_a_valid_quoted_value() {
+        assert_ne!(etag(1, 2, "text/html"), etag(1, 2, "text/plain"));
+        // A quote, backslash or space can never break out of the quoted value.
+        assert_eq!(etag(1, 2, "a\"b\\c d"), "\"1-2-abcd\"");
     }
 }

@@ -47,6 +47,14 @@ describe('<LoginGate>', () => {
     expect(html).toContain('disabled=""')
   })
 
+  // The server no longer splices the owner bearer into the page on ANY host,
+  // so the owner meets this gate too (once per browser) and needs to know
+  // where their key lives.
+  test('tells the owner where their access key is, wired to the field', () => {
+    expect(html).toContain('~/.supermux/auth_token')
+    expect(html).toContain('aria-describedby="supermux-access-key-hint"')
+  })
+
   test('names the invited colleague’s path, who has no key at all', () => {
     expect(html).toContain('Got an invite link? Open it')
   })

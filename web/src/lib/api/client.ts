@@ -25,9 +25,10 @@ export { authToken, baseUrl }
 // `fsToken`/`fsApiUrl` (and scheduler an identical `schedToken`/`schedApiUrl`);
 // those duplicates are now consolidated into this single canonical pair.
 
-/** Bearer token read off `window._SUPERMUX_AUTH_TOKEN` at call time. */
+/** Bearer token read at call time: the same source as `authToken()` (env.ts),
+ *  so a key the owner pasted into the login gate reaches every request. */
 export function apiToken(): string {
-  return window._SUPERMUX_AUTH_TOKEN ?? ''
+  return authToken()
 }
 
 /** Resolve `path` against the runtime base URL (`window._SUPERMUX_BASE_URL` →

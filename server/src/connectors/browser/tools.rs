@@ -176,6 +176,21 @@ async fn tool_handler(
         return Ok(Json(json!({ "ok": true, "result": tabs })));
     }
 
+    // 2b. **The scheme gate** on `navigate`, before a tab is resolved or a
+    //     browser is asked for. The server's Chrome runs OUTSIDE any jail, so a
+    //     `file:` URL would let a bot read the server's own files (the owner
+    //     token included) back through `read`; `chrome:`, `devtools:`,
+    //     `view-source:`, `data:`, `javascript:` and friends are no better.
+    if body.tool == "navigate" {
+        let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+        if agent_navigable(url).is_none() {
+            return Err(AppError::BadRequest(format!(
+                "the browser can only be sent to an http, https or about:blank URL, not {:?}",
+                url.chars().take(80).collect::<String>()
+            )));
+        }
+    }
+
     // 3. **The tab gate** (R2). `tab` absent ⇒ the scratch context, byte-for-byte
     //    today's behaviour. `tab` present ⇒ per-tab grant, containment, and
     //    usability, ALL before dispatch — so `read` and `screenshot` are covered
@@ -551,6 +566,25 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 /// adds no crates): only `http`/`https` are recognised, and everything else —
 /// `javascript:`, `data:`, `file:`, a relative path, a userinfo trick — yields
 /// `None`, which the caller turns into a refusal. Fail closed.
+/// The URL an agent may send the browser to, trimmed: `http(s)://<host>...` or
+/// exactly `about:blank`, schemes case-insensitive. `None` for everything else
+/// (`file:`, `chrome:`, `chrome-extension:`, `devtools:`, `view-source:`,
+/// `data:`, `javascript:`, `blob:`, `filesystem:`, other `about:` pages...).
+pub(super) fn agent_navigable(url: &str) -> Option<&str> {
+    let url = url.trim();
+    if url.eq_ignore_ascii_case("about:blank") {
+        return Some(url);
+    }
+    let scheme_end = url.find("://")?;
+    let scheme = &url[..scheme_end];
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return None;
+    }
+    // Same host rule as the human routes, on a lowercased scheme.
+    let normalized = format!("{}{}", scheme.to_ascii_lowercase(), &url[scheme_end..]);
+    host_of(&normalized).map(|_| url)
+}
+
 pub(super) fn host_of(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://")
@@ -748,13 +782,20 @@ fn drift_refuses(tool: &str) -> bool {
 /// off-allowlist without ever calling this function, and the next `read` would
 /// have returned whatever was then loaded.
 ///
-/// A scratch context has no allowlist and is unchanged.
+/// A scratch context has no allowlist, but every target is limited to http,
+/// https and about:blank ([`agent_navigable`]).
 async fn navigate(target: &Target, args: &Value) -> Result<Value, BrowserError> {
     let ctx = target.page();
     ctx.lock().ensure_agent()?;
     let url = str_arg(args, "url").ok_or_else(|| BrowserError::Protocol {
         method: "navigate".into(),
         message: "missing `url`".into(),
+    })?;
+    // Belt to the handler's scheme gate: this function must never hand a
+    // non-web URL to the unjailed Chrome, whoever calls it.
+    let url = agent_navigable(url).ok_or_else(|| BrowserError::Protocol {
+        method: "navigate".into(),
+        message: "only http, https or about:blank URLs".into(),
     })?;
     if let Target::Workspace(tab, origins) = target {
         let host = host_of(url).ok_or_else(|| BrowserError::OriginNotAllowed {
@@ -1323,6 +1364,67 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// **Scheme gate on the agent `navigate`** (scratch and tab alike). Before
+    /// this, a scratch context took any URL straight to `Page.navigate`, so a
+    /// granted bot could load `file:///.../auth_token` in the server's own Chrome
+    /// and `read` it back. Only http, https and about:blank pass; everything else
+    /// is a 400 naming the rule, refused before a browser is even asked for.
+    #[tokio::test]
+    async fn agent_navigate_refuses_every_non_web_scheme_before_any_chrome_spawns() {
+        let (state, dir) = test_state().await;
+        seed_session(&state, "dave", "tok-dave", true).await;
+        for bad in [
+            "file:///home/someone/.supermux/auth_token",
+            "FILE:///etc/passwd",
+            "  file:///etc/passwd",
+            "chrome://settings",
+            "chrome-extension://abc/page.html",
+            "devtools://devtools/bundled/inspector.html",
+            "view-source:http://127.0.0.1:8824/",
+            "data:text/html,<script>1</script>",
+            "javascript:alert(1)",
+            "blob:http://127.0.0.1/uuid",
+            "filesystem:http://127.0.0.1/temporary/x",
+            "about:config",
+            "ftp://example.com/",
+            "/relative",
+            "",
+        ] {
+            let resp = router_for(state.clone())
+                .oneshot(tool_request("dave", "tok-dave", "navigate", json!({ "url": bad })))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "navigate to {bad:?} must be refused");
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("http, https or about:blank"), "clear error for {bad:?}: {text}");
+        }
+        // The same gate on a tab call: refused before the tab is even resolved.
+        let resp = router_for(state.clone())
+            .oneshot(tool_request(
+                "dave",
+                "tok-dave",
+                "navigate",
+                json!({ "url": "file:///etc/passwd", "tab": "no-such-tab" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!state.browser.is_running().await, "a refused navigate must never spawn chrome");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn agent_navigable_accepts_only_web_urls_and_about_blank() {
+        for ok in ["https://example.com/", "HTTP://Example.com", "  https://a.test/x  ", "about:blank", "ABOUT:BLANK"] {
+            assert!(agent_navigable(ok).is_some(), "{ok:?} must be accepted");
+        }
+        assert_eq!(agent_navigable("  https://a.test/x  "), Some("https://a.test/x"), "trimmed");
+        for bad in ["about:blank#x", "about:srcdoc", "https://", "http:///x", "file:///x", "data:,x"] {
+            assert!(agent_navigable(bad).is_none(), "{bad:?} must be refused");
+        }
+    }
+
     #[test]
     fn a_selector_can_never_break_out_of_the_expression() {
         let hostile = "a\"); alert(1); //";
@@ -1723,10 +1825,30 @@ mod tests {
     // ── real-chrome end-to-end (phase 3's whole claim) ──────────────────────
 
     /// A page whose content is unambiguous to read back, and which can prove a
-    /// click landed.
-    fn tool_page() -> String {
+    /// click landed. Served over http from a throwaway loopback listener: the
+    /// agent `navigate` accepts only http, https and about:blank, so the old
+    /// `data:` fixture is (correctly) refused now.
+    async fn tool_page() -> String {
         let html = "<title>Phase3</title><body><h1 id=h>hello-from-phase-3</h1><button id=b onclick=\"document.getElementById('h').textContent='clicked-ok'\">go</button></body>";
-        format!("data:text/html,{}", html.replace(' ', "%20"))
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
     }
 
     async fn call(state: &AppState, session: &str, token: &str, tool: &str, args: Value) -> (StatusCode, Value) {
@@ -1767,7 +1889,7 @@ mod tests {
         seed_session(&state, "driver", "tok-driver", true).await;
 
         // ── 1. the agent's own loop ─────────────────────────────────────────
-        let (st, v) = call(&state, "driver", "tok-driver", "navigate", json!({ "url": tool_page() })).await;
+        let (st, v) = call(&state, "driver", "tok-driver", "navigate", json!({ "url": tool_page().await })).await;
         assert_eq!(st, StatusCode::OK, "navigate: {v}");
         assert_eq!(v["result"]["navigated"], json!(true));
         assert_eq!(v["result"]["title"], json!("Phase3"), "read the live title back");
@@ -1934,7 +2056,7 @@ mod tests {
 
         /// Open a page for `session` through the real endpoint.
         async fn open_page(state: &AppState, session: &str, token: &str) {
-            let (st, v) = call(state, session, token, "navigate", json!({ "url": tool_page() })).await;
+            let (st, v) = call(state, session, token, "navigate", json!({ "url": tool_page().await })).await;
             assert_eq!(st, StatusCode::OK, "navigate for {session}: {v}");
             assert_eq!(
                 state.browser.context_count().await,
@@ -2112,7 +2234,8 @@ mod tests {
             "the refused navigation must not have moved the page: {v}"
         );
 
-        // A javascript: URL can never satisfy the allowlist.
+        // A javascript: URL never reaches the allowlist: the scheme gate
+        // refuses it first, before the tab is even resolved.
         let (st, _) = call(
             &state,
             "alice",
@@ -2121,7 +2244,7 @@ mod tests {
             json!({ "tab": "tb_originscope1", "url": "javascript:1" }),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // ── THE LANDING HALF ────────────────────────────────────────────────
         // Navigate to an ON-allowlist URL whose PAGE then takes the tab
@@ -2321,3 +2444,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+

@@ -141,7 +141,7 @@ supermux fits if you want all of it on your own server under an open-source lice
 
 - One binary with the web app embedded, plus a SQLite database. At runtime the core needs `tmux` and Claude Code (or Codex). Some Bot mode features need more: `python3` for the `connect` helper and the mail connectors, `npx` or `uvx` for store connectors, a Chromium build for the shared browser, and `cloudflared` for temporary invite links. The installer does not install these.
 - The systemd unit runs as an unprivileged user with `ProtectSystem=strict`, `PrivateTmp`, a system-call filter, restricted address families and write access limited to the data directory, the service user's home and your project folders.
-- The dashboard API requires the owner token (`~/.supermux/auth_token`, mode 0600) or an invited person's login. The app page hands the token to browsers on trusted addresses such as localhost and your tailnet, so keep the port off the public internet.
+- The dashboard API requires the owner token (`~/.supermux/auth_token`, mode 0600) or an invited person's login. The app page never contains the token: the first time you open the app in a browser it asks for your access key (paste the owner token once), checks it with the server and remembers it in that browser. Keep the port off the public internet all the same.
 - The installer and updater support Linux (Ubuntu 22.04+, Debian 12+, x86_64 and aarch64). macOS, including a Mac mini, works with a manual build from source. Windows is not supported; WSL2 works as a Linux host.
 
 ## Limits

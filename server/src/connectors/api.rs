@@ -251,6 +251,9 @@ pub async fn catalog_icon(
         .await
         .map_err(|_| AppError::NotFound(format!("icon for '{id}'")))?;
     let ctype = sniff_image_type(&bytes);
+    // The bytes come from an upstream catalog and an svg is an active
+    // document when opened directly: the route's `files::content_safety_mw`
+    // layer sandboxes it, the same rule as /api/file/raw.
     Ok((
         [
             (axum::http::header::CONTENT_TYPE, ctype),

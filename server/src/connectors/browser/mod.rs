@@ -811,9 +811,20 @@ impl BrowserService {
             &self.cfg.profile,
         )
         .await?;
-        // From here `chrome` owns its own teardown: if the CDP connect fails,
+        // From here `chrome` owns its own teardown: if the CDP handshake fails,
         // dropping it kills the group and removes the profile.
-        let client = CdpClient::connect(chrome.ws_url()).await?;
+        let mut chrome = chrome;
+        let (read, write) = chrome
+            .take_cdp_pipe()
+            .ok_or_else(|| BrowserError::Launch("CDP pipe already taken".into()))?;
+        let client = CdpClient::over_pipe(read, write);
+        // Readiness: Chrome's first answer over the pipe. A Chrome that dies
+        // during startup closes the pipe, which fails this call promptly.
+        let version = client
+            .call_with_timeout(None, "Browser.getVersion", serde_json::json!({}), launch::CDP_READY_BUDGET)
+            .await
+            .map_err(|e| BrowserError::Launch(format!("chrome did not answer CDP: {e}")))?;
+        tracing::debug!(product = ?version.get("product"), "browser: chrome up (CDP over pipe)");
 
         // Install the process-lifetime background tasks exactly once, and only
         // now that a browser really exists (see module docs: a server with no
@@ -1368,6 +1379,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(!pid_alive(pid), "LEAK: chrome pid {pid} still alive after shutdown");
+    }
+
+    /// **No DevTools port.** The server's Chrome runs outside any jail; a CDP
+    /// port (even on loopback) let any local process drive it and read local
+    /// files. CDP now rides a pipe, so no process in Chrome's group may hold a
+    /// LISTENING TCP socket, while the browser still works through the pipe.
+    #[tokio::test]
+    #[ignore = "spawns a real chrome; run with --ignored on a box that has the pinned binary"]
+    async fn real_chrome_listens_on_no_tcp_port_and_still_answers_over_the_pipe() {
+        fn listening_inodes() -> std::collections::HashSet<String> {
+            let mut out = std::collections::HashSet::new();
+            for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+                let Ok(text) = std::fs::read_to_string(table) else { continue };
+                for line in text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    // col 3 = state (0A = LISTEN), col 9 = inode
+                    if cols.len() > 9 && cols[3] == "0A" {
+                        out.insert(cols[9].to_string());
+                    }
+                }
+            }
+            out
+        }
+        fn group_socket_inodes(pgid: u32) -> Vec<(u32, String)> {
+            let mut found = Vec::new();
+            for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+                // pgrp is the 3rd field after the `(comm)` closing paren.
+                let after = stat.rsplit(") ").next().unwrap_or("");
+                let pgrp = after.split_whitespace().nth(2).and_then(|v| v.parse::<u32>().ok());
+                if pgrp != Some(pgid) {
+                    continue;
+                }
+                let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+                for fd in fds.flatten() {
+                    if let Ok(link) = std::fs::read_link(fd.path()) {
+                        let l = link.to_string_lossy().to_string();
+                        if let Some(ino) = l.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
+                            found.push((pid, ino.to_string()));
+                        }
+                    }
+                }
+            }
+            found
+        }
+
+        let svc = BrowserService::new(BrowserConfig {
+            profile: ProfileMode::Ephemeral,
+            ..BrowserConfig::default()
+        });
+        if !svc.config().executable.exists() {
+            eprintln!("SKIP: no chrome at {}", svc.config().executable.display());
+            return;
+        }
+        let ctx = svc.context_for("pipe-check").await.expect("spawn + context over the pipe");
+        // The browser works end to end over the pipe.
+        ctx.navigate(lock::Actor::Agent, "about:blank").await.expect("navigate over the pipe");
+        let v = ctx.evaluate("1 + 1").await.expect("evaluate over the pipe");
+        assert_eq!(v, serde_json::json!(2));
+
+        let pid = svc.chrome_pid().await.expect("a chrome pid");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let listening = listening_inodes();
+        let socks = group_socket_inodes(pid);
+        let offenders: Vec<_> = socks.iter().filter(|(_, ino)| listening.contains(ino)).collect();
+        assert!(offenders.is_empty(), "chrome group holds LISTENING TCP sockets: {offenders:?}");
+        svc.shutdown().await;
     }
 
     /// REAL-CHROME end-to-end leak test (spec §13; this box has had chrome/rig

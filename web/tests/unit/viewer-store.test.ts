@@ -175,6 +175,37 @@ describe('resolve()', () => {
     expect(headers.Authorization).toBe('Bearer pasted-key')
   })
 
+  // The server no longer splices the owner bearer into the page, so a stored
+  // key is how the owner gets back in on every load after the first.
+  test('a stored key that the server REFUSES is dropped and the cookie/anon answer decides', async () => {
+    installStorage({ 'supermux:access-key': 'rotated-away' })
+    const calls = installFetch((_url, init) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization
+      return jsonRes(auth ? { authenticated: false } : { authenticated: false, login: { google: false } })
+    })
+    await useViewer.getState().resolve()
+    expect(useViewer.getState().viewer.kind).toBe('anon')
+    expect(globalThis.localStorage.getItem('supermux:access-key')).toBe(null)
+    // Second call is the plain cookie/anon ask, with no stale bearer on it.
+    expect(calls).toHaveLength(2)
+    expect((calls[1]!.init?.headers as Record<string, string> | undefined)?.Authorization).toBe(undefined)
+  })
+
+  test('a stored key with the server unreachable keeps the OWNER in the app, not the gate', async () => {
+    installStorage({ 'supermux:access-key': 'pasted-key' })
+    ;(globalThis as { fetch?: unknown }).fetch = () => Promise.reject(new Error('offline'))
+    await useViewer.getState().resolve()
+    expect(useViewer.getState().viewer.kind).toBe('owner')
+    expect(globalThis.localStorage.getItem('supermux:access-key')).toBe('pasted-key')
+  })
+
+  test('a stored key with a 5xx answer (server restarting) also stays owner', async () => {
+    installStorage({ 'supermux:access-key': 'pasted-key' })
+    installFetch(() => ({ ok: false, status: 502, json: () => Promise.resolve({}) }))
+    await useViewer.getState().resolve()
+    expect(useViewer.getState().viewer.kind).toBe('owner')
+  })
+
   test('resolution runs at most once per load (StrictMode double-mount)', async () => {
     const calls = installFetch(() => jsonRes({ authenticated: false }))
     await Promise.all([
