@@ -51,7 +51,11 @@ describe('<LoginGate>', () => {
   // so the owner meets this gate too (once per browser) and needs to know
   // where their key lives.
   test('tells the owner where their access key is, wired to the field', () => {
-    expect(html).toContain('~/.supermux/auth_token')
+    // The service user's file, not root's: on a Linux install supermux runs as
+    // `supermux`, and a root shell's ~/.supermux/auth_token is a different key.
+    expect(html).toContain('.supermux/auth_token')
+    expect(html).toContain('not root')
+    expect(html).toContain('sudo cat /home/supermux/.supermux/auth_token')
     expect(html).toContain('aria-describedby="supermux-access-key-hint"')
   })
 
