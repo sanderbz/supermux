@@ -129,7 +129,7 @@ zeroize = { version = "1.8", features = ["serde"] }  # wipe the restart password
 # spike (see sessions::native docs): +7 crates against this lockfile, 8.6 MiB/s
 # parse at 200x50, 9.7 MiB/session at a 2000-line history cap.
 alacritty_terminal = "0.26"
-notify = "7.0"                                           # FS watch for hot-reload (optional)
+notify = "8.2"                                           # FS watch for hot-reload (optional)
 shell-escape = "0.1"
 shellexpand = "3.1"
 url = "2.5"
