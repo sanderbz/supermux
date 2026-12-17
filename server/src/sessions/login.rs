@@ -495,6 +495,16 @@ pub fn read_login(capture: &str) -> Option<LoginSighting> {
     // Success first: it is the only stage that can sit under a finished paste
     // field, and reading it as "still waiting for a code" would leave the user
     // staring at an input box for a login that already worked.
+    // The account dialog after a login switch also prints `Logged in as …`, but
+    // it is a choice, not a finished login: `account_switch` owns that screen
+    // (and its freeze). Reading it as a login success froze the session as
+    // "signing in" and offered a confirm whose Enter would pick "Exit".
+    if block
+        .to_ascii_lowercase()
+        .contains(&super::account_switch::ACCOUNT_HEADER.to_ascii_lowercase())
+    {
+        return None;
+    }
     if block.contains("Login successful") || block.contains("Logged in as") {
         let email = win
             .iter()
