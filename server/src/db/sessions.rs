@@ -140,6 +140,10 @@ pub struct Session {
     /// sessions only (`sessions::valid_agent_bin`).
     #[serde(default)]
     pub agent_bin: String,
+    /// 1 = this session keeps no history on this machine (migration 0055): no
+    /// Claude transcript, no terminal copy after it stops. Set on create only.
+    #[serde(default)]
+    pub no_history: i64,
 }
 
 /// A row of the `session_runtime` table (ephemeral, persisted across restarts).
@@ -454,6 +458,8 @@ pub struct NewSession {
     /// The session's own agent binary (migration 0054), or empty for PATH.
     /// Validated by `sessions::create` (`valid_agent_bin`).
     pub agent_bin: String,
+    /// Keep no history of this session (migration 0055).
+    pub no_history: bool,
 }
 
 /// Insert a full session config row. `created_at` is set to now.
@@ -463,8 +469,8 @@ pub async fn create(pool: &SqlitePool, s: &NewSession) -> sqlx::Result<()> {
         "INSERT INTO sessions
             (name, display_name, dir, desc, provider, creator, flags, tags, branch, mcp,
              worktree, worktree_repo, host_id, company_id, runtime, model, archive_on_stop,
-             config_dir, agent_bin, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             config_dir, agent_bin, no_history, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&s.name)
     .bind(&s.display_name)
@@ -485,6 +491,7 @@ pub async fn create(pool: &SqlitePool, s: &NewSession) -> sqlx::Result<()> {
     .bind(s.archive_on_stop as i64)
     .bind(&s.config_dir)
     .bind(&s.agent_bin)
+    .bind(s.no_history as i64)
     .bind(now)
     .execute(pool)
     .await?;
@@ -535,6 +542,16 @@ pub async fn runtime_kind(pool: &SqlitePool, name: &str) -> sqlx::Result<Option<
     Ok(row.map(|(v,)| v))
 }
 
+/// Does this session keep no history (migration 0055)? `false` for an unknown
+/// name. A database error stays an error: it must never read as "history is fine".
+pub async fn no_history(pool: &SqlitePool, name: &str) -> sqlx::Result<bool> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT no_history FROM sessions WHERE name = ?")
+        .bind(name)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.is_some_and(|(v,)| v != 0))
+}
+
 /// The remote host a session runs on (`None` for a local session or an unknown name).
 /// A database error stays an error: it must never read as "local".
 pub async fn host_id(pool: &SqlitePool, name: &str) -> sqlx::Result<Option<i64>> {
@@ -563,10 +580,10 @@ pub async fn duplicate(pool: &SqlitePool, src: &str, new_name: &str) -> sqlx::Re
         "INSERT INTO sessions
             (name, display_name, dir, desc, provider, flags, pinned, auto_continue, auto_continue_msg,
              rate_limit_resume_text, tags, creator, branch, worktree, worktree_repo, mcp,
-             host_id, company_id, runtime, notif, mark_pin, model, memory, skills, config_dir, agent_bin, created_at)
+             host_id, company_id, runtime, notif, mark_pin, model, memory, skills, config_dir, agent_bin, no_history, created_at)
          SELECT ?, ?, dir, desc, provider, flags, 0, auto_continue, auto_continue_msg,
                 rate_limit_resume_text, tags, creator, branch, worktree, worktree_repo, mcp,
-                host_id, company_id, runtime, notif, mark_pin, model, memory, skills, config_dir, agent_bin, ?
+                host_id, company_id, runtime, notif, mark_pin, model, memory, skills, config_dir, agent_bin, no_history, ?
          FROM sessions WHERE name = ?",
     )
     .bind(new_name)

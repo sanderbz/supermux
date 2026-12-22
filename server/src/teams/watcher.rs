@@ -1265,6 +1265,7 @@ mod tests {
                 archive_on_stop: None,
                 config_dir: None,
                 agent_bin: Default::default(),
+                no_history: Default::default(),
                 ..Default::default()
             },
         )
@@ -1315,6 +1316,7 @@ mod tests {
                 archive_on_stop: None,
                 config_dir: None,
                 agent_bin: Default::default(),
+                no_history: Default::default(),
                 ..Default::default()
             },
         )
@@ -1389,6 +1391,7 @@ mod tests {
                 archive_on_stop: None,
                 config_dir: None,
                 agent_bin: Default::default(),
+                no_history: Default::default(),
                 ..Default::default()
             },
         )
@@ -1461,6 +1464,7 @@ mod tests {
                 archive_on_stop: None,
                 config_dir: None,
                 agent_bin: Default::default(),
+                no_history: Default::default(),
                 ..Default::default()
             },
         )
@@ -1543,6 +1547,7 @@ mod tests {
             archive_on_stop: None,
             config_dir: None,
             agent_bin: Default::default(),
+            no_history: Default::default(),
             ..Default::default()
         };
         crate::sessions::create(&state, mk("old-host", "/old")).await.unwrap();
@@ -2087,6 +2092,7 @@ mod tests {
                 archive_on_stop: false,
                 config_dir: String::new(),
                 agent_bin: Default::default(),
+                no_history: Default::default(),
             },
         )
         .await
@@ -2119,6 +2125,7 @@ mod tests {
                 archive_on_stop: false,
                 config_dir: String::new(),
                 agent_bin: Default::default(),
+                no_history: Default::default(),
             },
         )
         .await

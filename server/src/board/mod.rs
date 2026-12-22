@@ -977,6 +977,7 @@ async fn start_handler(
                 // Boots on the daemon default Claude login.
                 config_dir: None,
                 agent_bin: Default::default(),
+                no_history: Default::default(),
             };
             crate::sessions::create(&state, create_input).await?;
             // Boot it so the steering deliver-loop has a live pane to talk to.

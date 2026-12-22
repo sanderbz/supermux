@@ -485,6 +485,22 @@ pub fn remove_session_data(name: &str, data_dir: &Path) {
     }
 }
 
+/// Delete the recorded terminal output of a stopped `no_history` session: the
+/// live segment, the rotated one and a crash's evidence copy. The rest of the
+/// directory (`meta.json`, exit marker, `holder.log`) holds no screen content
+/// and stays, so the session can be started again. Call it after the holder was
+/// killed.
+pub fn remove_recording(name: &str, data_dir: &Path) {
+    let dir = spool::session_dir(data_dir, name);
+    for path in [spool::spool_path(&dir), spool::prev_spool_path(&dir), dir.join(CRASHED_SPOOL)] {
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(session = %name, path = %path.display(), error = %e, "native: could not remove the terminal recording");
+            }
+        }
+    }
+}
+
 /// Move `old`'s on-disk state to `new` (the slug rename path).
 ///
 /// The spool dir and the holder socket are NAME-KEYED, so a rename that only

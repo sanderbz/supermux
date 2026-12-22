@@ -98,6 +98,7 @@ async fn make_session(h: &Harness, name: &str) -> String {
             archive_on_stop: false,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         },
     )
     .await

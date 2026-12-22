@@ -106,6 +106,7 @@ async fn session_create_and_start_never_install_the_statusline() {
             archive_on_stop: None,
             config_dir: None,
             agent_bin: Default::default(),
+            no_history: Default::default(),
             ..Default::default()
         },
     )

@@ -80,6 +80,7 @@ fn create_input(name: &str, dir: &std::path::Path) -> CreateInput {
         archive_on_stop: None,
         config_dir: None,
         agent_bin: Default::default(),
+        no_history: Default::default(),
         ..Default::default()
     }
 }
