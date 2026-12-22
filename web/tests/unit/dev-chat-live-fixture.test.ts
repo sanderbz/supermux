@@ -247,6 +247,12 @@ describe('coverage: every state the surface can be in', () => {
     expect(c.notice).toEqual({ kind: 'dialog-terminal', detail: 'Esc to cancel' })
   })
 
+  test('ghost-draft sends: CC’s predicted prompt and its caret cell are not an unsent draft', () => {
+    // Derived through the real lens + gate. When the caret cell (inverse, not
+    // dim) read as a typed letter, this was `{ kind: 'tui-draft', detail: 'N' }`.
+    expect(byId.get('ghost-draft')!.composer!.notice).toBeUndefined()
+  })
+
   test('every other state leaves the composer to A3’s read-only shell', () => {
     const live = states.filter((s) => s.composer)
     expect(live.map((s) => s.id)).toEqual([
@@ -264,6 +270,8 @@ describe('coverage: every state the surface can be in', () => {
       'handoff-failed',
       'schedule-draft',
       'panel',
+      // The composer ghost: CC's predicted prompt is not a draft to refuse on.
+      'ghost-draft',
       // r2 finding 34: the dialog-question refusal AND the card it points at,
       // on one screen. A composer state because the notice is the composer's
       // banner — and the pair is the whole point, since the failure was the two
