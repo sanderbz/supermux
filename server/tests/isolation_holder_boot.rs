@@ -38,16 +38,21 @@ use supermux_server::sessions::native::runtime::NativeSession;
 
 /// The native runtime re-execs `supermux-server pty-holder` and finds that binary
 /// with `current_exe()` — which inside a test binary is the TEST.
-/// `SUPERMUX_HOLDER_BIN` is the documented override, so point it at the real bin
-/// `cargo test` has already built beside our deps dir. Returns `None` when it is
-/// not there (a `--no-run` / doc build), and the test skips rather than fails.
-fn holder_bin() -> Option<PathBuf> {
-    let bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("supermux-server")))
-        .filter(|p| p.exists())?;
+/// `SUPERMUX_HOLDER_BIN` is the documented override, so point it at the bin cargo
+/// built for this test run. The path comes from cargo, not from a guess about the
+/// target layout: a guess that went stale made both tests here skip silently.
+fn holder_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_supermux-server"));
     std::env::set_var("SUPERMUX_HOLDER_BIN", &bin);
-    Some(bin)
+    bin
+}
+
+/// The Linux CI runners enforce Landlock. If one stops doing so, the denial half
+/// must fail there instead of being skipped unnoticed.
+fn assert_enforced_on_linux_ci(enforced: bool) {
+    if cfg!(target_os = "linux") && std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(enforced, "Landlock is not enforced on this CI runner");
+    }
 }
 
 fn wrote(path: &std::path::Path) -> String {
@@ -56,10 +61,7 @@ fn wrote(path: &std::path::Path) -> String {
 
 #[tokio::test]
 async fn a_confined_company_holder_boots_and_still_denies_a_sibling_company() {
-    let Some(bin) = holder_bin() else {
-        eprintln!("no supermux-server binary beside the test; skipping");
-        return;
-    };
+    let bin = holder_bin();
     let Some(home) = dirs::home_dir() else {
         eprintln!("no home dir; skipping");
         return;
@@ -154,13 +156,14 @@ async fn a_confined_company_holder_boots_and_still_denies_a_sibling_company() {
 
     let iso = IsolationRuntime::from_mode(IsolationMode::BestEffort);
     let enforced = iso.probe().best_level.is_enforced() && iso.confinement_usable();
+    assert_enforced_on_linux_ci(enforced);
     let mut plan = iso
         .plan_for(&company, &home)
         .expect("best-effort always yields a plan");
     // TEST-ONLY GRANT. In production `SandboxSpec::for_company` allow-lists
     // `current_exe()` + its parent, which IS the holder binary. Here
-    // `current_exe()` is the test binary in `target/debug/deps`, one level below
-    // the `supermux-server` we point `SUPERMUX_HOLDER_BIN` at — so grant that dir
+    // `current_exe()` is the test binary, in another dir than the
+    // `supermux-server` we point `SUPERMUX_HOLDER_BIN` at — so grant that dir
     // explicitly. It is a build dir, unrelated to the sibling secret below.
     if let Some(parent) = bin.parent() {
         plan.allow_rw(parent.to_path_buf());
@@ -378,10 +381,7 @@ async fn a_confined_company_holder_boots_and_still_denies_a_sibling_company() {
 /// …while the jail is still a jail (half 2 of the test above, unchanged).
 #[tokio::test]
 async fn a_confined_company_bot_can_run_the_shared_browser_mcp_server() {
-    let Some(bin) = holder_bin() else {
-        eprintln!("no supermux-server binary beside the test; skipping");
-        return;
-    };
+    let bin = holder_bin();
     if std::process::Command::new("python3").arg("--version").output().is_err() {
         eprintln!("no python3; skipping");
         return;
@@ -415,6 +415,7 @@ async fn a_confined_company_bot_can_run_the_shared_browser_mcp_server() {
     std::fs::create_dir_all(&data_dir).expect("mk data dir");
     let iso = IsolationRuntime::from_mode(IsolationMode::BestEffort);
     let enforced = iso.probe().best_level.is_enforced() && iso.confinement_usable();
+    assert_enforced_on_linux_ci(enforced);
     let mut plan = iso.plan_for(&company, &home).expect("a plan");
     if let Some(parent) = bin.parent() {
         plan.allow_rw(parent.to_path_buf());
