@@ -299,11 +299,6 @@ export const BENCH_CAPTURE = [
   ' \u001b[38;5;244mEsc to cancel · Tab to amend · ctrl+e to explain\u001b[0m',
 ].join('\n')
 
-/**
- * The plan-approval frame (a0, CC 2.1.231 — `tests/fixtures/tui/plan-approval.txt`).
- * Verbatim rows, so the card the bench draws is built by the SAME lens + registry
- * path the app uses; nothing about this state is hand-assembled.
- */
 /** A clear screen whose composer holds CC's predicted prompt: the caret as an
  *  INVERSE cell on the first letter, the rest DIM. See
  *  `chat-a4c-continuity.test.ts`. */
@@ -313,6 +308,11 @@ export const BENCH_GHOST_CAPTURE = [
   '\u001b[0m❯ \u001b[7mN\u001b[0;2mow tag the release and post the changelog\u001b[0m',
 ].join('\n')
 
+/**
+ * The plan-approval frame (a0, CC 2.1.231 — `tests/fixtures/tui/plan-approval.txt`).
+ * Verbatim rows, so the card the bench draws is built by the SAME lens + registry
+ * path the app uses; nothing about this state is hand-assembled.
+ */
 export const BENCH_PLAN_CAPTURE = [
   ' Ready to code?',
   '',
