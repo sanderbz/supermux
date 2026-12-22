@@ -33,7 +33,15 @@ pub const PASTE_THRESHOLD: usize = 400;
 /// Located once at first use. `None` if tmux is not installed.
 static TMUX_BIN: Lazy<Option<PathBuf>> = Lazy::new(|| which::which("tmux").ok());
 
+/// Every local tmux call goes through here, so this is also where unit tests are
+/// kept away from it: in a test build tmux counts as not installed. Code under
+/// test that wakes a session (a board claim, for one) otherwise starts a real
+/// pane with a real agent on the developer's default tmux server, and it stays
+/// behind after the run. Tests that need tmux run it on a private `-L` socket.
 fn tmux_bin() -> Result<&'static Path> {
+    if cfg!(test) {
+        return Err(anyhow!("unit tests do not use the local tmux server"));
+    }
     TMUX_BIN
         .as_deref()
         .ok_or_else(|| anyhow!("tmux not found on PATH (install tmux)"))
@@ -1621,6 +1629,21 @@ mod sync_feature_tests {
         // default socket. A leak here would just leave one private socket
         // behind for the duration of the OS session — harmless.
         let _ = Command::new("tmux").args(["-L", &socket, "kill-server"]).output();
+    }
+}
+
+#[cfg(test)]
+mod test_build_guard {
+    use super::*;
+
+    /// A claim on a stopped session wakes it, and in a unit test that must not
+    /// reach the developer's own tmux server.
+    #[tokio::test]
+    async fn unit_tests_cannot_start_a_local_tmux_session() {
+        let name = format!("test-guard-{}", std::process::id());
+        let tmux = Tmux::new(&name);
+        let started = tmux.new_session(Path::new("/tmp"), &HashMap::new(), "sleep 1").await;
+        assert!(started.is_err(), "a unit test started a real tmux session");
     }
 }
 
