@@ -9,8 +9,9 @@
 What "identical" means: for each captured dialog, the block from its title line (Bash command / Create file /
 Edit file / Ready to code?) is compared from the QUESTION line down to the end of the footer — question, every
 row, every sub-hint, the footer — whitespace collapsed (a wrap is not a change), with only the values the run
-itself chose normalised: the test dir <T>, artifact numbers (bash5.txt), the plan file's random name, and the
-`↑ N more lines` scroll hint (it depends on how long the plan body is).
+itself chose normalised: the test dir <T>, artifact numbers (bash5.txt), the plan file's random name (also where
+the plan footer cuts it short, `…an-5-x-y.md`), and the `↑ N more lines` scroll hint (it depends on how long the
+plan body is).
 """
 import json
 import os
@@ -59,6 +60,7 @@ def block(path, t):
     text = re.sub(r'/private/tmp/claude-501/[A-Za-z0-9]+', '<T>', text)  # the base corpus's own test dirs
     text = re.sub(r'\b(bash|py|write|edit|hello)\d+\.txt', r'\1N.txt', text)
     text = re.sub(r'plans/[A-Za-z0-9-]+\.md', 'plans/P.md', text)
+    text = re.sub(r'…[A-Za-z0-9-]+\.md', '…P.md', text)  # the same name, cut short in the plan footer
     text = re.sub(r' ?↑ \d+ more lines?', '', text)  # a scroll hint that depends on the plan's length
     return title + ' | ' + text
 
