@@ -1316,3 +1316,238 @@ async fn cross_company_rename_frame_drops_the_foreign_from_path() {
         "a same-company from is preserved"
     );
 }
+
+/// `GET /api/file/raw` for `name`, full body or a byte range, through the
+/// whole router (so the outermost security-header layers apply too).
+async fn raw_headers(env: &TestEnv, name: &str, body: &[u8], range: bool) -> axum::http::HeaderMap {
+    let target = env.work_dir.join(name);
+    std::fs::write(&target, body).unwrap();
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/file/raw?path={}", enc(&target)))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+    if range {
+        req = req.header(header::RANGE, "bytes=0-3");
+    }
+    let resp = env.app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    assert!(resp.status().is_success(), "{name}: {}", resp.status());
+    resp.headers().clone()
+}
+
+fn csp(h: &axum::http::HeaderMap) -> String {
+    h.get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
+}
+
+/// An agent-written `.html` / `.svg` / xml opened through "Open raw" used to be
+/// an ACTIVE same-origin document: its script could read the owner's stored
+/// access key. Every such response must now be a sandboxed (opaque-origin,
+/// script-less) document, on both the full and the ranged path.
+#[tokio::test]
+async fn raw_active_content_is_served_as_a_sandboxed_document() {
+    let env = setup().await;
+    let script = b"<html><script>localStorage.getItem('supermux:access-key')</script></html>";
+    for (name, body) in [
+        ("report.html", &script[..]),
+        ("report.htm", &script[..]),
+        ("page.xhtml", &script[..]),
+        ("pic.svg", &b"<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>"[..]),
+        ("feed.xml", &b"<?xml version='1.0'?><x/>"[..]),
+        ("doc.xsl", &b"<?xml version='1.0'?><x/>"[..]),
+        ("noext", &script[..]),
+        ("blob.bin", &script[..]),
+    ] {
+        for range in [false, true] {
+            let h = raw_headers(&env, name, body, range).await;
+            let policy = csp(&h);
+            assert!(
+                policy.split(';').any(|d| d.trim() == "sandbox"),
+                "{name} (range={range}) must carry CSP sandbox, got {policy:?}"
+            );
+            assert!(!policy.contains("allow-scripts") && !policy.contains("allow-same-origin"));
+            assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff", "{name}");
+        }
+    }
+}
+
+/// Inert media keep rendering inline exactly as before: no sandbox on images,
+/// video, audio, plain text, and never on PDF (Chrome's viewer breaks under it).
+#[tokio::test]
+async fn raw_inert_media_are_not_sandboxed() {
+    let env = setup().await;
+    for name in ["a.png", "a.jpg", "a.gif", "a.webp", "a.mp4", "a.webm", "a.mp3", "a.txt", "a.pdf"] {
+        let h = raw_headers(&env, name, b"0123456789", false).await;
+        let policy = csp(&h);
+        assert!(!policy.contains("sandbox"), "{name} must not be sandboxed, got {policy:?}");
+    }
+}
+
+/// `/api/uploads` keeps forcing a download for active types and now also
+/// sandboxes them, so the same rule holds on every route that serves
+/// user/agent bytes.
+#[tokio::test]
+async fn uploaded_svg_is_a_sandboxed_download() {
+    let env = setup().await;
+    let svg = json!({ "name": "pic.svg", "data": base64_std(b"<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>") });
+    let resp = env.app.clone().oneshot(authed_json(Method::POST, "/api/upload", &svg)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "the upload route accepts an svg");
+    let url = json_body(resp).await["url"].as_str().unwrap().to_string();
+    let resp = env.app.clone().oneshot(authed(Method::GET, &url)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let h = resp.headers();
+    assert!(csp(h).split(';').any(|d| d.trim() == "sandbox"), "upload svg CSP: {:?}", csp(h));
+    assert_eq!(h.get(header::CONTENT_DISPOSITION).unwrap(), "attachment");
+}
+
+/// The connector catalog's mirrored icons come from an upstream registry and
+/// may be svg: opened directly, they must be inert too.
+#[tokio::test]
+async fn catalog_svg_icon_is_sandboxed_and_png_is_not() {
+    let env = setup().await;
+    for (id, bytes, sandboxed) in [
+        ("svg-icon-test", &b"<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>"[..], true),
+        ("png-icon-test", &[0x89, b'P', b'N', b'G', 0, 0][..], false),
+    ] {
+        let path = supermux_server::connectors::catalog::icon_path(&env.data_dir, id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let resp = env
+            .app
+            .clone()
+            .oneshot(authed(Method::GET, &format!("/api/connectors/catalog/icon/{id}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{id}");
+        let policy = csp(resp.headers());
+        assert_eq!(policy.split(';').any(|d| d.trim() == "sandbox"), sandboxed, "{id}: {policy:?}");
+    }
+}
+
+fn has_sandbox(h: &axum::http::HeaderMap) -> bool {
+    csp(h).split(';').any(|d| d.trim() == "sandbox")
+}
+
+/// Raw request helper returning (status, headers) for any method/headers.
+async fn raw_req(env: &TestEnv, method: Method, uri: &str, extra: &[(header::HeaderName, &str)]) -> (StatusCode, axum::http::HeaderMap) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+    for (k, v) in extra {
+        req = req.header(k, *v);
+    }
+    let resp = env.app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    (resp.status(), resp.headers().clone())
+}
+
+/// The 304 bypass: a conditional GET answered 304 without the sandbox, the
+/// browser merged the baseline CSP into its cached copy, and a reload ran the
+/// script. EVERY response from these routes must now carry nosniff, and the
+/// sandbox unless it is a success for an inert type: 304, 416, HEAD and
+/// errors included.
+#[tokio::test]
+async fn raw_every_status_of_an_active_file_carries_the_sandbox() {
+    let env = setup().await;
+    let target = env.work_dir.join("report.html");
+    std::fs::write(&target, b"<script>1</script>").unwrap();
+    let uri = format!("/api/file/raw?path={}", enc(&target));
+
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(has_sandbox(&h), "304 must keep the sandbox, got {:?}", csp(&h));
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::RANGE, "bytes=9999-")]).await;
+    assert_eq!(st, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert!(has_sandbox(&h), "416 must carry the sandbox, got {:?}", csp(&h));
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+
+    let (st, h) = raw_req(&env, Method::HEAD, &uri, &[]).await;
+    assert!(st.is_success(), "HEAD: {st}");
+    assert!(has_sandbox(&h), "HEAD must carry the sandbox");
+
+    let missing = format!("/api/file/raw?path={}", enc(&env.work_dir.join("nope.html")));
+    let (st, h) = raw_req(&env, Method::GET, &missing, &[]).await;
+    assert!(st.is_client_error(), "missing file: {st}");
+    assert!(has_sandbox(&h), "an error response must carry the sandbox too");
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+
+    let (st, h) = raw_req(&env, Method::GET, "/api/uploads/does-not-exist.svg", &[]).await;
+    assert!(st.is_client_error());
+    assert!(has_sandbox(&h), "uploads error response must carry the sandbox");
+    let (st, h) = raw_req(&env, Method::GET, "/api/connectors/catalog/icon/no-such-icon", &[]).await;
+    assert!(st.is_client_error());
+    assert!(has_sandbox(&h), "catalog icon error response must carry the sandbox");
+}
+
+/// A 304 for an inert type must not gain the sandbox: the browser merges the
+/// 304's headers into its cached copy, and a sandboxed PDF breaks Chrome's
+/// viewer. The 304 states the same Content-Type as the 200 it revalidates.
+#[tokio::test]
+async fn raw_304_of_a_pdf_stays_unsandboxed() {
+    let env = setup().await;
+    let target = env.work_dir.join("doc.pdf");
+    std::fs::write(&target, b"%PDF-1.4").unwrap();
+    let uri = format!("/api/file/raw?path={}", enc(&target));
+    let (_, h) = raw_req(&env, Method::GET, &uri, &[]).await;
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(!has_sandbox(&h), "a PDF 304 must not be sandboxed, got {:?}", csp(&h));
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+}
+
+/// The type-swap bypass: an agent opens-raw an .html (cached, sandboxed), then
+/// repoints the same path at a .txt of identical size and mtime. With an
+/// ETag of only mtime+size the old validator still matched, the server said
+/// 304 text/plain, no sandbox was sent, and the browser merged the baseline
+/// CSP into its cached HTML. The validator now covers the type, so a type
+/// change can never revalidate: it is a fresh 200 with the new body.
+#[tokio::test]
+async fn raw_type_swap_behind_a_symlink_never_revalidates_as_304() {
+    let env = setup().await;
+    let html = env.work_dir.join("a.html");
+    let txt = env.work_dir.join("b.txt");
+    std::fs::write(&html, b"<script>x</script>").unwrap();
+    std::fs::write(&txt, b"plain text 1234567").unwrap();
+    assert_eq!(std::fs::metadata(&html).unwrap().len(), std::fs::metadata(&txt).unwrap().len());
+    let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for p in [&html, &txt] {
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+    let link = env.work_dir.join("view");
+    std::os::unix::fs::symlink(&html, &link).unwrap();
+    let uri = format!("/api/file/raw?path={}", enc(&link));
+
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(has_sandbox(&h), "the html is sandboxed");
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&txt, &link).unwrap();
+    let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+    assert_eq!(st, StatusCode::OK, "a type change must not revalidate as 304 (got {st}, {h:?})");
+    assert_ne!(h.get(header::ETAG).unwrap().to_str().unwrap(), etag, "the validator changed");
+    assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+}
+
+/// A stable file still revalidates: html 304 stays sandboxed, pdf 304 does not.
+#[tokio::test]
+async fn raw_stable_files_still_revalidate_with_the_right_headers() {
+    let env = setup().await;
+    for (name, body, sandboxed) in [("s.html", &b"<script>1</script>"[..], true), ("s.pdf", &b"%PDF-1.4"[..], false)] {
+        let p = env.work_dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        let uri = format!("/api/file/raw?path={}", enc(&p));
+        let (_, h) = raw_req(&env, Method::GET, &uri, &[]).await;
+        let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        let (st, h) = raw_req(&env, Method::GET, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED, "{name}");
+        assert_eq!(has_sandbox(&h), sandboxed, "{name}: {:?}", csp(&h));
+        assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    }
+}

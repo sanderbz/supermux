@@ -126,8 +126,8 @@ mod tests {
             .unwrap()
             .get("n");
         assert_eq!(
-            applied, 53,
-            "expected fifty-three applied migrations (0001-0005, 0007-0054)"
+            applied, 54,
+            "expected fifty-four applied migrations (0001-0005, 0007-0055)"
         );
 
         // 0037 applied cleanly: the new nullable company_id column exists and a
@@ -228,6 +228,7 @@ mod tests {
             archive_on_stop: false,
             config_dir: "/home/agent/.claude-second".into(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
         sessions::create(&pool, &new).await.unwrap();
 
@@ -459,6 +460,7 @@ mod tests {
             archive_on_stop: false,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
         sessions::create(&pool, &ns).await.unwrap();
         let got = sessions::get(&pool, "bot-a").await.unwrap().unwrap();
@@ -489,6 +491,7 @@ mod tests {
             archive_on_stop: false,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
         sessions::create(&pool, &main).await.unwrap();
         let got_main = sessions::get(&pool, "main-a").await.unwrap().unwrap();

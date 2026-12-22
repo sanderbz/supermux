@@ -89,7 +89,7 @@ pub fn router_for() -> Router<AppState> {
     Router::new()
         .route("/api/ls", get(ls))
         .route("/api/file", get(get_file).put(put_file))
-        .route("/api/file/raw", get(get_raw))
+        .route("/api/file/raw", get(get_raw).layer(axum::middleware::from_fn(content_safety_mw)))
         .route(
             "/api/fs/upload",
             post(fs_upload).layer(DefaultBodyLimit::max((FS_UPLOAD_MAX + 1024 * 1024) as usize)),
@@ -105,7 +105,10 @@ pub fn router_for() -> Router<AppState> {
             "/api/upload",
             post(upload).layer(DefaultBodyLimit::max(UPLOAD_MAX * 2)),
         )
-        .route("/api/uploads/{filename}", get(serve_upload))
+        .route(
+            "/api/uploads/{filename}",
+            get(serve_upload).layer(axum::middleware::from_fn(content_safety_mw)),
+        )
         .route("/api/autocomplete/dir", get(autocomplete_dir))
         // List the deploy-configured project dirs' immediate subdirs with
         // git-repo metadata, so the "Where" picker can render real
@@ -598,15 +601,23 @@ async fn get_raw(
         return Err(AppError::BadRequest("path is a directory".into()));
     }
     let total = stat.size;
-    let etag = range::etag(stat.modified, total);
     let mime = mime_for(&abs);
+    // The validator covers the type (see `range::etag`), so a type change can
+    // never be answered 304.
+    let etag = range::etag(stat.modified, total, &mime);
 
     // Conditional GET.
     if let Some(inm) = header_str(&headers, header::IF_NONE_MATCH) {
         if inm.split(',').any(|t| t.trim() == etag) {
+            // Content-Type rides along so `content_safety_mw` can tell an
+            // inert 304 from an active one (it is the same as the 200's).
             return build(
                 StatusCode::NOT_MODIFIED,
-                &[(header::ETAG, &etag), (header::CACHE_CONTROL, CACHE_HEADER)],
+                &[
+                    (header::CONTENT_TYPE, &mime),
+                    (header::ETAG, &etag),
+                    (header::CACHE_CONTROL, CACHE_HEADER),
+                ],
                 Body::empty(),
             );
         }
@@ -1169,12 +1180,12 @@ async fn serve_upload(
         .map_err(|_| AppError::NotFound("upload not found".into()))?;
     let mime = mime_for(&path);
     let disposition = upload_disposition(&mime);
+    // nosniff + the sandbox come from `content_safety_mw` on this route.
     build(
         StatusCode::OK,
         &[
             (header::CONTENT_TYPE, &mime),
             (header::CACHE_CONTROL, "private, max-age=3600"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CONTENT_DISPOSITION, disposition),
         ],
         Body::from(bytes),
@@ -1512,6 +1523,73 @@ fn mime_for(p: &Path) -> String {
     mime_guess::from_path(p).first_or_octet_stream().to_string()
 }
 
+/// The CSP that turns a served file into an INERT document: an opaque origin
+/// with no scripts, forms, popups or plugins (no `allow-*` tokens at all). It
+/// only matters when the file is opened as a top-level document ("Open raw");
+/// as an `<img>` / `<video>` subresource a response CSP is ignored. It replaces
+/// the baseline policy, so it repeats the baseline's `frame-ancestors 'none'`:
+/// nobody may frame the inert document either.
+pub(crate) const SANDBOX_CSP: &str = "sandbox; frame-ancestors 'none'";
+
+/// Types that are inert when the browser opens them as a document and so keep
+/// rendering exactly as before: raster images, audio, video, plain text and
+/// PDF (Chrome's PDF viewer breaks under a sandbox CSP). Everything else (HTML,
+/// XHTML, SVG, any XML, JavaScript, unknown and octet-stream bytes) gets
+/// [`SANDBOX_CSP`]: an allowlist, so a type nobody thought of fails closed.
+pub(crate) fn is_inert_inline(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(
+        m.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+            | "text/plain"
+            | "application/pdf"
+    ) || m.starts_with("video/")
+        || m.starts_with("audio/")
+}
+
+/// Route layer for every route that serves user/agent-controlled bytes
+/// (`/api/file/raw`, `/api/uploads/{f}`, the catalog icon). It runs on EVERY
+/// response the handler (or an extractor rejection) produces, whatever the
+/// status or method, so a new branch cannot forget it:
+///   * always `X-Content-Type-Options: nosniff`;
+///   * `CSP: sandbox` unless the response is a 2xx or a 304 whose
+///     Content-Type is [inert](is_inert_inline).
+///
+/// The 304 rule is why this is a layer: a browser MERGES a 304's headers into
+/// its cached copy, so a 304 without the sandbox let the outer baseline CSP
+/// replace it and a reload ran the cached file's script. A 304 counts as inert
+/// only when it states an inert Content-Type (`get_raw` sends the same one as
+/// the 200 it revalidates); one without a Content-Type is sandboxed. Keeping an
+/// inert 304 unsandboxed matters for PDF, whose viewer breaks under a sandbox.
+pub(crate) async fn content_safety_mw(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    let status = resp.status();
+    let inert = (status.is_success() || status == StatusCode::NOT_MODIFIED)
+        && resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_inert_inline);
+    let h = resp.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    if inert {
+        h.remove(header::CONTENT_SECURITY_POLICY);
+    } else {
+        h.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(SANDBOX_CSP));
+    }
+    resp
+}
+
 fn b64_standard() -> base64::engine::general_purpose::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
 }
@@ -1827,10 +1905,25 @@ mod tests {
         // url is `/api/uploads/<uuid>-evil.html` — extract the filename.
         let filename = url.rsplit('/').next().unwrap().to_string();
 
-        let resp = serve_upload(State(state.clone()), axum::extract::Path(filename))
+        // Through the route, so its `content_safety_mw` layer is included
+        // (nosniff and the sandbox live there now, not in the handler).
+        use tower::ServiceExt;
+        let resp = router_for()
+            .with_state(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/uploads/{filename}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .expect("serve_upload");
         let headers = resp.headers();
+        assert_eq!(
+            headers.get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+            Some(SANDBOX_CSP),
+            "uploaded HTML must be sandboxed",
+        );
         assert_eq!(
             headers.get(header::X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()),
             Some("nosniff"),

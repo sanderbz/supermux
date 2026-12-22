@@ -9,10 +9,10 @@
 //     + icons + a 3s-timeout NetworkFirst copy of the HTML doc). It is NOT a
 //     data layer — `/api/*` and `/ws/*` are never intercepted, so the bearer
 //     gate + WS first-frame auth run exactly as without a SW.
-//   - The auth token lives on `window._SUPERMUX_AUTH_TOKEN` (never localStorage,
-//     never in the SW source). It only ever appears inside the freshly fetched
-//     HTML doc; on token rotation Settings drops the `supermux-html` cache so no
-//     stale doc can serve an old token.
+//   - The served HTML doc never carries the owner token. The owner's access
+//     key is pasted into the login gate and kept in localStorage (see env.ts
+//     `authToken()`); it is never in the SW source or the SW caches. On token
+//     rotation Settings still drops the `supermux-html` cache.
 
 import { registerSW } from 'virtual:pwa-register'
 import { injectIOSSplashLinks } from '@/lib/ios-splash'

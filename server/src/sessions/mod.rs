@@ -367,6 +367,9 @@ pub struct SessionView {
     /// The session's own agent binary (migration 0054); empty = the provider's
     /// command on PATH. ADDITIVE field, always present.
     pub agent_bin: String,
+    /// This session keeps no history (migration 0055): there is no transcript
+    /// to read, so its chat view and recall stay empty by design.
+    pub no_history: bool,
     /// Last 6 lines of `last_capture`, ANSI-stripped.
     pub preview_lines: Vec<String>,
     /// Same last 6 lines, with SGR escape sequences preserved — the colour-true
@@ -775,6 +778,7 @@ fn view(
         archive_on_stop: s.archive_on_stop != 0,
         config_dir: s.config_dir.clone(),
         agent_bin: s.agent_bin.clone(),
+        no_history: s.no_history != 0,
         preview_lines: preview_lines(last_capture),
         preview_ansi: last_n_lines(last_capture_ansi, 20),
         activity: act.as_ref().and_then(|a| a.activity.clone()),
@@ -1408,6 +1412,16 @@ pub struct CreateInput {
     /// caller (opt-in, default off).
     #[serde(default)]
     pub archive_on_stop: Option<bool>,
+    /// Keep no history of this session on this machine (migration 0055): Claude
+    /// Code writes no transcript, prompt history or tool-result files, and
+    /// supermux stores no screen preview or archive dump and deletes the terminal
+    /// recording when the session stops. The price: an empty chat view, no
+    /// preview, no recall and no resume, so a restart starts a new conversation.
+    /// Still recorded, as for every session: the start of the last prompt sent to
+    /// it (`last_send_text`). Local Claude sessions only; set on create, never
+    /// changed. Absent = history as always.
+    #[serde(default)]
+    pub no_history: Option<bool>,
     /// Deliver this prompt and start the agent right after create (the
     /// create + start sequence every scheduler boot already does), so one
     /// API call replaces the disabled-stub-schedule + run-now pattern.
@@ -1597,6 +1611,20 @@ pub async fn create(state: &AppState, input: CreateInput) -> Result<SessionView,
         }
     };
 
+    let no_history = input.no_history.unwrap_or(false);
+    if no_history {
+        if input.host_id.is_some() {
+            return Err(AppError::BadRequest(
+                "no_history is only supported for local sessions".into(),
+            ));
+        }
+        if !lifecycle::launches_claude(&provider) {
+            return Err(AppError::BadRequest(format!(
+                "no_history only applies to Claude sessions, not '{provider}'"
+            )));
+        }
+    }
+
     let agent_bin = match input.agent_bin.as_deref().map(str::trim) {
         None | Some("") => String::new(),
         Some(raw) => {
@@ -1740,6 +1768,7 @@ pub async fn create(state: &AppState, input: CreateInput) -> Result<SessionView,
         config_dir,
         // Empty = the provider's command on PATH (migration 0054).
         agent_bin,
+        no_history,
     };
     db::sessions::create(&state.pool, &new).await?;
     // End of the guarded section: the row exists now, so a concurrent spawn on
@@ -2475,6 +2504,12 @@ async fn create_handler(
         if input.config_dir.as_deref().is_some_and(|d| !d.trim().is_empty()) {
             return Err(AppError::Forbidden(
                 "only the owner can choose which Claude login a session uses".into(),
+            ));
+        }
+        // Same for leaving no trace: the owner decides which bots keep no history.
+        if input.no_history == Some(true) {
+            return Err(AppError::Forbidden(
+                "only the owner can create a session that keeps no history".into(),
             ));
         }
         match input.company_id {
@@ -3512,6 +3547,7 @@ mod tests {
             archive_on_stop: None,
             config_dir: None,
             agent_bin: Default::default(),
+            no_history: Default::default(),
             ..Default::default()
         }
     }

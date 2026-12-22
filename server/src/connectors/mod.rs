@@ -94,7 +94,11 @@ pub fn router_for(state: AppState) -> Router {
         .route("/api/connectors/catalog", get(api::catalog))
         .route("/api/connectors/catalog/refresh", post(api::catalog_refresh))
         // Locally-cached (never hotlinked) catalog icon bytes.
-        .route("/api/connectors/catalog/icon/{id}", get(api::catalog_icon))
+        .route(
+            "/api/connectors/catalog/icon/{id}",
+            get(api::catalog_icon)
+                .layer(axum::middleware::from_fn(crate::files::content_safety_mw)),
+        )
         .route("/api/connectors/{id}", get(api::get_one).delete(api::remove))
         // Import a `.mcpb` manifest.json → a connector card.
         .route("/api/connectors/import", post(api::import_mcpb))

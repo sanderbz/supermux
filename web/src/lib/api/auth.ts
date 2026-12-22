@@ -127,5 +127,9 @@ export async function verifyAccessKey(key: string): Promise<KeyCheck> {
   } catch {
     return 'unreachable'
   }
-  return body.authenticated === true ? 'ok' : 'rejected'
+  // Only the bearer itself proves the key: `/auth/me` answers an accepted owner
+  // bearer as role `owner`, and otherwise falls back to a session cookie (an
+  // invited member or admin). A refused key with a cookie beside it must read
+  // as `rejected`, or the app keeps a dead owner key (every call a 401).
+  return body.authenticated === true && body.identity?.role === 'owner' ? 'ok' : 'rejected'
 }

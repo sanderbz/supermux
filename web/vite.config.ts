@@ -64,10 +64,11 @@ export default defineConfig({
     //
     // Auth-safety contract (what the service worker must never break):
     //   - `/` (the HTML doc) is fetched NetworkFirst with a 3s timeout. The doc
-    //     carries the injected `window._SUPERMUX_AUTH_TOKEN`, so a stale cached doc
-    //     would leak an old token — NetworkFirst keeps the cache as a 3s-timeout
-    //     fallback only, and the entry is dropped on token rotation (Settings →
-    //     Rotate token posts `{type:'token-rotated'}`, see sw-token-guard.ts).
+    //     carries NO credential (the server never injects the owner token; the
+    //     owner signs in through the access-key gate), so the cached copy is
+    //     only a 3s-timeout offline fallback. It is still dropped on token
+    //     rotation (Settings, Rotate token posts `{type:'token-rotated'}`, see
+    //     sw-token-guard.ts) so a copy from before this change cannot linger.
     //   - `/api/*` and `/ws/*` are NEVER intercepted (navigateFallbackDenylist
     //     + a runtime no-op): every request hits the network and is bearer-gated
     //     by the backend exactly as without a SW. The SW never bypasses auth.
@@ -194,8 +195,8 @@ export default defineConfig({
         navigateFallback: null,
         runtimeCaching: [
           {
-            // The HTML document carries the auth token — NetworkFirst with a
-            // 3s timeout means a live token always wins; the cache is only a
+            // The HTML document carries no credential. NetworkFirst with a 3s
+            // timeout means the live shell always wins; the cache is only a
             // brief offline-shell fallback. Cache name `supermux-html` is the one
             // Settings → Rotate token drops on rotation.
             //

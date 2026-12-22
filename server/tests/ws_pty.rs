@@ -168,6 +168,7 @@ async fn make_session(state: &AppState, name: &str) {
             archive_on_stop: None,
             config_dir: None,
             agent_bin: Default::default(),
+            no_history: Default::default(),
             ..Default::default()
         },
     )

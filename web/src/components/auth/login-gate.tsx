@@ -11,10 +11,12 @@
  * routes and above `<OnboardingHost>` (App.tsx), so nothing else can paint first.
  *
  * Two audiences, one screen:
- *   • the OWNER, reaching their own box on a host that (by design) never gets the
- *     spliced admin bearer — they paste their access key. It is VERIFIED against
- *     `/auth/me` before it is stored, so a wrong key can never be persisted into
- *     a half-broken session.
+ *   • the OWNER, on ANY host: the server never puts the owner bearer in the page
+ *     (any local process could read it there), so the owner pastes their access
+ *     key once per browser. It is VERIFIED against `/auth/me` before it is
+ *     stored, so a wrong key can never be persisted into a half-broken session.
+ *     The field says where the key lives, since an owner who used to be let in
+ *     automatically meets this screen once.
  *   • an INVITED colleague, who has no key at all — they open their invite link,
  *     which mints the session cookie server-side. That is the secondary line.
  *
@@ -37,6 +39,8 @@ import * as React from 'react'
 import { Logo } from '@/components/logo'
 import { googleLoginUrl, verifyAccessKey } from '@/lib/api/auth'
 import { storeAccessKey } from '@/lib/viewer'
+import { setWindowToken } from '@/env'
+import { useViewer } from '@/stores/viewer-store'
 
 export interface LoginGateProps {
   /** Called with the verified key once the server has accepted it. Defaults to a
@@ -69,16 +73,19 @@ export function LoginGate({ onAuthenticated, google = false }: LoginGateProps) {
     setError(null)
     const result = await verifyAccessKey(candidate)
     if (result === 'ok') {
-      // Honest about the ONE way this can half-succeed: the key works, but
-      // private-mode storage refused to keep it, so the next load asks again.
+      // The ONE way this can half-succeed: the key works, but private-mode
+      // storage refuses to keep it; then this page carries on with it in memory
+      // and the next load asks again.
       const kept = storeAccessKey(candidate)
-      if (!kept) {
-        setError("Signed in, but this browser wouldn't remember the key.")
-      }
       if (onAuthenticated) {
         onAuthenticated(candidate)
-      } else {
+      } else if (kept) {
         window.location.reload()
+      } else {
+        // Storage refused (private mode): a reload would only bring the gate
+        // back. Keep the key for this page instead and carry on without one.
+        setWindowToken(candidate)
+        useViewer.getState().adopt({ kind: 'owner' })
       }
       return
     }
@@ -159,13 +166,22 @@ export function LoginGate({ onAuthenticated, google = false }: LoginGateProps) {
               autoFocus={keyOpen}
               placeholder="Paste your access key"
               aria-invalid={error ? true : undefined}
-              aria-describedby={error ? 'supermux-access-key-error' : undefined}
+              aria-describedby={
+                error
+                  ? 'supermux-access-key-hint supermux-access-key-error'
+                  : 'supermux-access-key-hint'
+              }
               onChange={(e) => {
                 setKey(e.target.value)
                 if (error) setError(null)
               }}
               className="h-11 w-full rounded-lg border border-input bg-card px-3 text-base outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
             />
+            <p id="supermux-access-key-hint" className="text-sm text-muted-foreground">
+              Your access key is in <code className="font-mono text-[13px]">.supermux/auth_token</code> in
+              the home folder of the user supermux runs as, not root&apos;s. A Linux server install:{' '}
+              <code className="font-mono text-[13px]">sudo cat /home/supermux/.supermux/auth_token</code>.
+            </p>
             {error && (
               <p
                 id="supermux-access-key-error"
@@ -192,7 +208,7 @@ export function LoginGate({ onAuthenticated, google = false }: LoginGateProps) {
         {/* The invited colleague's path. They have no key — the magic link IS
             their credential (`GET /auth/invite?token=…` mints the cookie). */}
         <p className="mt-6 text-center text-sm text-muted-foreground">
-          Got an invite link? Open it — it signs you in.
+          Got an invite link? Open it to sign in.
         </p>
       </div>
     </div>
