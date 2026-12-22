@@ -57,6 +57,7 @@ async fn insert_session(state: &supermux_server::state::AppState, name: &str, ar
         archive_on_stop,
         config_dir: String::new(),
         agent_bin: Default::default(),
+        no_history: Default::default(),
     };
     db::sessions::create(&state.pool, &new).await.unwrap();
 }

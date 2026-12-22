@@ -39,9 +39,12 @@
 // The subagent prompt asked for `Authorization: Bearer`, but that is physically
 // impossible for the browser `EventSource` API — the `?_token=` query is the
 // documented, server-supported equivalent and is what the board hook uses
-// too. The token is read from `window` at runtime — NEVER embedded in source.
+// too. The token is read via `authToken()` at call time, NEVER embedded in source.
 
 import * as React from 'react'
+
+// Relative, not `@/env`: see the note in lib/api/client.ts (bun unit tests).
+import { authToken } from '../env'
 
 export type SseStatus = 'connecting' | 'open' | 'closed'
 
@@ -161,7 +164,7 @@ function jitter(ms: number): number {
 }
 
 function sseUrl(): string {
-  const token = window._SUPERMUX_AUTH_TOKEN ?? ''
+  const token = authToken()
   const base = (window._SUPERMUX_BASE_URL ?? import.meta.env.BASE_URL).replace(
     /\/$/,
     '',

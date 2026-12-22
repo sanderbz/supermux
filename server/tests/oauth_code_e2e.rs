@@ -1044,3 +1044,28 @@ async fn the_headers_helper_endpoint_answers_only_the_granted_session_with_its_o
     assert_eq!(v["headers"]["Authorization"], json!("Bearer at-1"));
     std::fs::remove_dir_all(&h.data_dir).ok();
 }
+
+/// The Host allowlist in `redirect_base` only chooses the callback address; it
+/// is never a credential. A caller that presents a trusted-looking Host
+/// (loopback, `*.ts.net`) but no owner bearer is refused by the bearer layer
+/// before the handler runs: no flow is stored and the provider never sees a
+/// registration.
+#[tokio::test]
+async fn a_trusted_host_without_the_owner_bearer_cannot_start_a_sign_in() {
+    let h = harness().await;
+    for host in [BOX_HOST, "localhost", "box.taild681cb.ts.net"] {
+        let (st, _, _) = send(
+            &h.app,
+            Method::POST,
+            &format!("/api/connectors/{ID}/oauth/start"),
+            false,
+            Some(host),
+            Some(json!({ "session_name": "bot", "return_to": "/store" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "Host {host} alone must not start a flow");
+    }
+    assert_eq!(h.state.oauth_code_flows.len(), 0, "no flow stored");
+    assert!(h.mock.lock().unwrap().registrations.is_empty(), "no DCR registration");
+    std::fs::remove_dir_all(&h.data_dir).ok();
+}

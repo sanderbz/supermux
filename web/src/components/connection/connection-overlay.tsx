@@ -69,7 +69,7 @@ const VISUALS: Record<'offline' | 'server_unreachable' | 'auth_invalid', VisualS
   auth_invalid: {
     Icon: KeyRound,
     headline: 'Sign in again.',
-    body: 'Your session expired. Reopen supermux from a trusted link to refresh your token.',
+    body: 'Your access key or session is no longer accepted. Reload to sign in again.',
     ctaLabel: 'Reload',
     showCountdown: false,
   },
@@ -232,11 +232,9 @@ export function ConnectionOverlay() {
 
   const onCta = React.useCallback(() => {
     if (status.kind === 'auth_invalid') {
-      // Hard reload re-fetches the HTML doc + its injected
-      // window._SUPERMUX_AUTH_TOKEN, which is the documented re-auth path
-      // (see brand/copy.ts ERROR.unauthorized — "Reopen supermux from a
-      // trusted link to refresh it"). Same effect as the user reopening the
-      // bookmark, no extra UI.
+      // A hard reload re-resolves the viewer: a refused stored key is dropped
+      // and the login gate asks for the current one (the page itself never
+      // carries the owner bearer).
       window.location.reload()
       return
     }

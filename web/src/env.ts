@@ -39,6 +39,19 @@ export function authToken(): string {
   return window._SUPERMUX_AUTH_TOKEN ?? storedAccessKey()
 }
 
+/** Is a bearer already on `window`? Only something other than the server
+ *  puts one there (the e2e harness, a native wrap's bootstrap, a token rotation
+ *  in Settings): the served page never carries the owner token. */
+export function hasWindowToken(): boolean {
+  return typeof window !== 'undefined' && !!window._SUPERMUX_AUTH_TOKEN
+}
+
+/** Put a fresh bearer on `window` for the rest of this page's life (token
+ *  rotation). The stored access key is what the next load signs in with. */
+export function setWindowToken(token: string): void {
+  window._SUPERMUX_AUTH_TOKEN = token
+}
+
 /** API base URL. Falls back to same-origin via `import.meta.env.BASE_URL`. */
 export function baseUrl(): string {
   return window._SUPERMUX_BASE_URL ?? import.meta.env.BASE_URL

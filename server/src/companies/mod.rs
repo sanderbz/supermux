@@ -391,6 +391,7 @@ async fn provision_group_chat(state: &AppState, company: &Company) {
             // Boots on the daemon default Claude login.
             config_dir: None,
             agent_bin: Default::default(),
+            no_history: Default::default(),
         },
     )
     .await;

@@ -275,6 +275,14 @@ describe('verifyAccessKey — three outcomes, not two', () => {
     expect(await verifyAccessKey('bad-key')).toBe('rejected')
   })
 
+  test('a refused key beside a member session cookie is `rejected`, not the cookie\'s `ok`', async () => {
+    // /auth/me falls back to the cookie when the bearer is not the owner's: the
+    // answer is authenticated, but as a member — the key itself proves nothing.
+    installFetch(() => jsonRes({ authenticated: true, identity: { role: 'admin', company_id: 7 } }))
+    const { verifyAccessKey } = await import('../../src/lib/api/auth')
+    expect(await verifyAccessKey('rotated-key')).toBe('rejected')
+  })
+
   test('an unreachable server is `unreachable`, never silently "wrong key"', async () => {
     ;(globalThis as { fetch?: unknown }).fetch = () => Promise.reject(new Error('offline'))
     const { verifyAccessKey } = await import('../../src/lib/api/auth')

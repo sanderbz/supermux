@@ -841,8 +841,12 @@ pub async fn tick(
     // reconciliation is one pure classification and no extra I/O.
     super::login::observe(name, &capture);
 
-    // last_capture writeback — ALWAYS (canonical preview source).
-    db::sessions::set_last_capture(&state.pool, name, &capture, &capture_ansi).await?;
+    // last_capture writeback — ALWAYS (canonical preview source), except for a
+    // `no_history` session: its screen never reaches the database, so its tile
+    // has no preview. Status is classified from `capture` above either way.
+    if !db::sessions::no_history(&state.pool, name).await? {
+        db::sessions::set_last_capture(&state.pool, name, &capture, &capture_ansi).await?;
+    }
 
     let tail = tail_lines(&capture);
     let tail_ansi = tail_lines(&capture_ansi);
@@ -2733,6 +2737,7 @@ mod boot_reconcile_tests {
             archive_on_stop: None,
             config_dir: None,
             agent_bin: Default::default(),
+            no_history: Default::default(),
             ..Default::default()
         };
         crate::sessions::create(state, inp).await.expect("create");
@@ -2938,6 +2943,7 @@ mod dead_holder_tests {
             archive_on_stop: None,
             config_dir: None,
             agent_bin: Default::default(),
+            no_history: Default::default(),
             ..Default::default()
         };
         crate::sessions::create(state, inp).await.expect("create");

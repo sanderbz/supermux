@@ -452,6 +452,10 @@ fn write_codex_role_file(config: &crate::config::Config, s: &Session) -> Option<
     }
 }
 
+/// Claude Code's switch for "write no transcript and no prompt history". Set in
+/// the pane of a `no_history` session only (migration 0055).
+pub const NO_HISTORY_ENV: &str = "CLAUDE_CODE_SKIP_PROMPT_HISTORY";
+
 /// Per-session tmux env. Excludes the dashboard bearer by construction.
 ///
 /// `agent_teams` gates the experimental Claude Code Agent Teams feature:
@@ -468,6 +472,7 @@ fn build_env(
     provider: &str,
     agent_teams: bool,
     host_id: Option<i64>,
+    no_history: bool,
 ) -> HashMap<String, String> {
     let scheme = if config.tls.cert_path.is_some() || config.tls.self_signed {
         "https"
@@ -527,11 +532,17 @@ fn build_env(
     // below: per-pane, purely additive, and never in [`AGENT_NESTING_ENV`] (the
     // scrub list is markers an agent exports about ITSELF — pinned disjoint by
     // `the_scrub_list_and_the_injected_env_are_disjoint`).
+    //
+    // The one exception is a session created with `no_history` (migration
+    // 0055): it asked for the opposite, so it gets the documented off switch
+    // and never the force flag next to it.
     if launches_claude(provider) {
-        env.insert(
-            "CLAUDE_CODE_FORCE_SESSION_PERSISTENCE".to_string(),
-            "1".to_string(),
-        );
+        let key = if no_history {
+            NO_HISTORY_ENV
+        } else {
+            "CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"
+        };
+        env.insert(key.to_string(), "1".to_string());
     }
     // Tell the shell it's running in a 256-colour xterm-compatible terminal.
     // Without TERM the spawned pane inherits whatever (or nothing) the supermux
@@ -1688,15 +1699,55 @@ fn at_resume_picker(capture: &str) -> bool {
 /// this folder" (see [`keys_to_accept_trust`] — the option order is not fixed),
 /// which also records the dir as trusted so it never reappears for that path.
 fn at_trust_dialog(capture: &str) -> bool {
-    // The dialog is open only while its words are near the bottom of the screen. Once answered, Claude draws
-    // its own UI below it and the words scroll up into the history, where they must not refuse a send for good.
+    // The dialog is open only while its CHOICE ROWS are near the bottom of the screen. Once answered, Claude
+    // draws its own UI below it and the rows scroll up into the history, where they must not refuse a send.
+    // The dialog's words alone prove nothing: a session that merely talks about the dialog prints them too,
+    // and reading that as the gate refused every send and every rhythm to a session idle at its prompt.
     let mut rows: Vec<&str> = capture.lines().collect();
     while rows.last().is_some_and(|l| l.trim().is_empty()) {
         rows.pop();
     }
-    let c = rows[rows.len().saturating_sub(TRUST_DIALOG_ROWS)..].join("\n").to_lowercase();
-    (c.contains("trust the files") || c.contains("trust this folder") || c.contains("do you trust"))
-        || (c.contains("safety check") && c.contains("trust"))
+    let window = &rows[rows.len().saturating_sub(TRUST_DIALOG_ROWS)..];
+    let c = window.join("\n").to_lowercase();
+    if !(c.contains("trust the files")
+        || c.contains("trust this folder")
+        || c.contains("do you trust")
+        || (c.contains("safety check") && c.contains("trust")))
+    {
+        return false;
+    }
+    // Its choice rows: Claude's "Yes, I trust this folder" / "No, exit", Codex's "Yes, continue" / "No, quit".
+    let yes = window.iter().rposition(|l| trust_option_text(l).starts_with("yes"));
+    let no = window.iter().rposition(|l| {
+        let o = trust_option_text(l);
+        o == "no" || o.starts_with("no,") || o.starts_with("no ")
+    });
+    let Some(yes) = yes else {
+        return false;
+    };
+    // The menu's caret sits on one of its options (a frame caught mid-draw may not show the "No" row yet).
+    if !has_menu_caret(window[yes]) && !no.is_some_and(|n| has_menu_caret(window[n])) {
+        return false;
+    }
+    // Claude's own empty composer below the options means the menu is history (or quoted text), not open.
+    !window[yes.max(no.unwrap_or(0)) + 1..].iter().any(|l| {
+        let t = l.trim();
+        t == "❯" || t == "›"
+    })
+}
+
+/// A trust-menu row with its caret and numbering removed, lowercased: "❯ 1. Yes, I trust this folder" →
+/// "yes, i trust this folder".
+fn trust_option_text(line: &str) -> String {
+    let x = line.trim_start().to_lowercase();
+    let x = x.trim_start_matches(['❯', '›', '>', ' ', '\t']);
+    x.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ').to_string()
+}
+
+/// Does this row start with a menu caret (`❯`, `›`) followed by option text?
+fn has_menu_caret(line: &str) -> bool {
+    let t = line.trim_start();
+    (t.starts_with('❯') || t.starts_with('›')) && t.chars().skip(1).any(|c| !c.is_whitespace())
 }
 
 /// Rows from the bottom that hold a trust dialog (it is about ten tall, with its choices last).
@@ -3393,6 +3444,7 @@ async fn start_locked_inner(
         &s.provider,
         agent_teams,
         s.host_id,
+        s.no_history != 0,
     );
 
     // ── connector store (migration 0031): the shared per-session seam ──────────
@@ -3832,6 +3884,9 @@ pub async fn stop(state: &AppState, name: &str) -> Result<(), AppError> {
     };
 
     if !rt.alive().await {
+        if s.no_history != 0 {
+            super::native::remove_recording(name, &state.config.data_dir);
+        }
         db::sessions::set_last_status(&state.pool, name, "stopped").await?;
         broadcast_status(state, name, "stopped");
         emit_board_if_linked(state, name).await;
@@ -3888,6 +3943,9 @@ pub async fn stop(state: &AppState, name: &str) -> Result<(), AppError> {
     // 4. Definitive teardown. A failure here is surfaced but status still cleans.
     if let Err(e) = rt.kill().await {
         emit_alert(state, name, "error", &format!("stop teardown failed: {e}"));
+    }
+    if s.no_history != 0 {
+        super::native::remove_recording(name, &state.config.data_dir);
     }
 
     // 4b. Invalidate the cached live pty stream. The tmux pane this stream's
@@ -4653,6 +4711,7 @@ pub async fn archive(state: &AppState, name: &str) -> Result<String, AppError> {
     if !db::sessions::exists(&state.pool, name).await? {
         return Err(AppError::NotFound(format!("session '{name}'")));
     }
+    let no_history = db::sessions::no_history(&state.pool, name).await?;
     let job_id = uuid::Uuid::new_v4().to_string();
 
     // SYNCHRONOUS: flip `archived = 1` before returning the response so the
@@ -4725,7 +4784,9 @@ pub async fn archive(state: &AppState, name: &str) -> Result<String, AppError> {
     tokio::spawn(async move {
         // Runtime seam. Best-effort: an unresolvable runtime dumps an empty
         // archive rather than failing the (already-202'd) job.
+        // A `no_history` session is not captured and gets no dump file.
         let content = match state.runtime_for(&name).await {
+            _ if no_history => String::new(),
             Ok(rt) if rt.alive().await => rt.capture_full().await.unwrap_or_default(),
             _ => String::new(),
         };
@@ -4736,6 +4797,9 @@ pub async fn archive(state: &AppState, name: &str) -> Result<String, AppError> {
         let path = archive_dir.join(format!("{name}-{ts}.log"));
         let write_path = path.clone();
         let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if no_history {
+                return Ok(());
+            }
             std::fs::create_dir_all(&archive_dir)?;
             std::fs::write(&write_path, content)?;
             Ok(())
@@ -4752,6 +4816,9 @@ pub async fn archive(state: &AppState, name: &str) -> Result<String, AppError> {
                 }
             }
             let _ = rt.kill().await;
+        }
+        if no_history {
+            super::native::remove_recording(&name, &state.config.data_dir);
         }
 
         // Nudge both per-session background loops to re-check their guard NOW
@@ -4782,6 +4849,7 @@ pub async fn archive(state: &AppState, name: &str) -> Result<String, AppError> {
         state.forget_session(&name);
 
         let detail = match write_res {
+            Ok(Ok(())) if no_history => format!("archived without a terminal copy (job {job})"),
             Ok(Ok(())) => format!("archived to {} (job {job})", path.display()),
             _ => format!("archive write failed (job {job})"),
         };
@@ -5303,6 +5371,52 @@ mod agent_ready_heuristics_tests {
         // `trusted` false on an empty result and re-scans next tick.
         assert!(keys_to_accept_trust("some unrelated capture with a ❯ prompt").is_empty());
         assert!(keys_to_accept_trust("Yes, I trust this folder\n  No, exit").is_empty()); // no cursor glyph
+    }
+
+    /// bouw-654/655: a session that TALKS about the trust dialog, idle at its empty composer, is not on it.
+    #[test]
+    fn talk_about_the_trust_dialog_above_an_empty_composer_is_not_the_gate() {
+        // The supermux screen from the report: the dialog's words in the agent's own text, a `/clear` hint and a
+        // running shell in the footer, and the empty composer last.
+        let talk = "⏺ The send was refused: the server thought the pane was on the folder trust dialog\n  \
+                    (\"Do you trust the files in this folder?\" / \"Yes, I trust this folder\").\n\
+                    ✻ Baked for 12s · done 7:04 AM · 1 shell still running\n\
+                    ──────────────────────────────────────────────── supermux ─\n\
+                    ❯ \n\
+                    ────────────────────────────────────────────────────────────\n  \
+                    ⏵⏵ bypass permissions on · 1 shell · ↓ to manage\n  \
+                    new task? /clear to save 129.5k tokens";
+        assert!(!at_trust_dialog(talk), "the dialog's words in a session's own text are not the dialog");
+        assert!(send_block(talk) != Some(SendBlock::Gate("trust")));
+        // Even both option rows quoted (with a caret) are history once the empty composer is drawn below them.
+        let quoted = "⏺ Max wrote the dialog out:\n   ❯ 1. Yes, I trust this folder\n     2. No, exit\n\
+                      ──────────────────────────────────────────────── max ─\n\
+                      ❯ \n\
+                      ────────────────────────────────────────────────────────────\n  \
+                      ⏵⏵ auto mode on (shift+tab to cycle)";
+        assert!(!at_trust_dialog(quoted), "an empty composer below the options means the menu is not open");
+        // The words without the option rows: never the gate.
+        assert!(!at_trust_dialog("Quick safety check: do you trust this folder? I will explain it to Max."));
+        // Option-like rows without the dialog's words: not the trust gate either.
+        assert!(!at_trust_dialog("Proceed?\n ❯ 1. Yes\n   2. No"));
+    }
+
+    /// Both real layouts of the open dialog are still the gate, with the old and the flipped option order.
+    #[test]
+    fn the_open_trust_dialog_is_still_the_gate_in_both_layouts() {
+        let old = "Accessing workspace:\n /opt/projects/x\n Quick safety check: Is this a project you created or \
+                   one you trust?\n Claude Code'll be able to read, edit, and execute files here.\n\n \
+                   ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n Enter to confirm · Esc to cancel";
+        assert!(at_trust_dialog(old));
+        assert_eq!(send_block(old), Some(SendBlock::Gate("trust")));
+        let flipped = "Accessing workspace:\n /opt/projects/x\n Quick safety check: Is this a project you created or \
+                       one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel";
+        assert!(at_trust_dialog(flipped));
+        assert_eq!(send_block(flipped), Some(SendBlock::Gate("trust")));
+        // Codex's variant keeps counting as the trust gate.
+        let codex = "> You are in /Users/x/projects/y\n\n  Do you trust the contents of this directory?\n\n\
+                     › 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue";
+        assert!(at_trust_dialog(codex));
     }
 
     #[test]
@@ -6283,6 +6397,7 @@ mod company_confinement_gate_tests {
             archive_on_stop: 0,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         }
     }
 
@@ -6457,13 +6572,13 @@ mod build_env_tests {
     /// scrub would silently disarm a per-pane escape hatch.
     #[test]
     fn panes_skip_the_oh_my_zsh_update_question() {
-        let env = build_env(&cfg(), "bot", "tok", "claude", false, None);
+        let env = build_env(&cfg(), "bot", "tok", "claude", false, None, false);
         assert_eq!(env.get("DISABLE_AUTO_UPDATE").map(String::as_str), Some("true"));
     }
 
     #[test]
     fn the_scrub_list_and_the_injected_env_are_disjoint() {
-        let env = build_env(&cfg(), "s", "tok", "claude", true, None);
+        let env = build_env(&cfg(), "s", "tok", "claude", true, None, false);
         for key in AGENT_NESTING_ENV {
             assert!(
                 !env.contains_key(*key),
@@ -6499,7 +6614,7 @@ mod build_env_tests {
         assert_eq!(AGENT_NESTING_ENV.len(), 8, "the scrub list is the eight markers");
 
         // Half 2: every Claude pane forces persistence on.
-        let env = build_env(&cfg(), "s", "tok", "claude", false, None);
+        let env = build_env(&cfg(), "s", "tok", "claude", false, None, false);
         assert_eq!(
             env.get("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE").map(String::as_str),
             Some("1"),
@@ -6507,7 +6622,14 @@ mod build_env_tests {
         );
         // A legacy/unknown non-shell row falls through to CLAUDE in
         // `build_launch_command`, so it needs the Claude env too.
-        let legacy = build_env(&cfg(), "s", "tok", "legacy-agent", false, None);
+        // A `no_history` session asked for the opposite: the off switch, and no
+        // force flag beside it.
+        let quiet = build_env(&cfg(), "s", "tok", "claude", false, None, true);
+        assert_eq!(quiet.get(NO_HISTORY_ENV).map(String::as_str), Some("1"));
+        assert!(!quiet.contains_key("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"));
+        assert!(!env.contains_key(NO_HISTORY_ENV), "every other session keeps its transcript");
+
+        let legacy = build_env(&cfg(), "s", "tok", "legacy-agent", false, None, false);
         assert_eq!(
             legacy.get("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE").map(String::as_str),
             Some("1"),
@@ -6515,7 +6637,7 @@ mod build_env_tests {
         );
         // …and the providers that never launch `claude` do not get it.
         for provider in ["codex", "shell", "kimi"] {
-            let other = build_env(&cfg(), "s", "tok", provider, false, None);
+            let other = build_env(&cfg(), "s", "tok", provider, false, None, false);
             assert!(
                 !other.contains_key("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"),
                 "{provider} does not launch claude — no Claude-only env",
@@ -6531,7 +6653,7 @@ mod build_env_tests {
         // CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 makes Claude render inline in the
         // normal buffer so xterm keeps a real scrollback (only Claude reads it;
         // codex/shell ignore it, same as the FORCE_SYNC sibling).
-        let env = build_env(&cfg(), "s", "tok", "claude", false, None);
+        let env = build_env(&cfg(), "s", "tok", "claude", false, None, false);
         assert_eq!(
             env.get("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN").map(String::as_str),
             Some("1"),
@@ -6592,6 +6714,7 @@ mod build_env_tests {
             archive_on_stop: 0,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
 
         let (command, resume_intended) = build_launch_command(&config, &session, &[]);
@@ -6660,6 +6783,7 @@ mod build_env_tests {
             archive_on_stop: 0,
             config_dir: String::new(),
             agent_bin: "/opt/tools/codex-0.177/bin/codex".into(),
+            no_history: 0,
         };
         let (command, _) = build_launch_command(&config, &session, &[]);
         let bin = "/opt/tools/codex-0.177/bin/codex";
@@ -6727,6 +6851,7 @@ mod build_env_tests {
             archive_on_stop: 0,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
 
         // Fresh: no cc handles → `--name`, not resume-intended.
@@ -6803,6 +6928,7 @@ mod build_env_tests {
             archive_on_stop: 0,
             config_dir: "/home/agent/.claude-second".into(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
 
         let (command, _resume) = build_launch_command(&config, &base, &[]);
@@ -6891,6 +7017,7 @@ mod build_env_tests {
             archive_on_stop: 0,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
 
         let (command, _resume) = build_launch_command(&config, &session, &[]);
@@ -6994,6 +7121,7 @@ mod build_env_tests {
             archive_on_stop: 0,
             config_dir: "/home/agent/.claude-second".into(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
         // `shell` is deliberately absent: `start` settles a shell session
         // without ever calling this builder, so there is no launch line to
@@ -7057,6 +7185,7 @@ mod build_env_tests {
             archive_on_stop: 0,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         };
 
         let (command, _resume) = build_launch_command(&config, &session, &[]);
@@ -7293,6 +7422,7 @@ mod build_env_tests {
             archive_on_stop: 0,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         }
     }
 

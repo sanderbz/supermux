@@ -72,7 +72,7 @@ pub fn router_for(state: AppState) -> Router {
 /// The file holding the SHA-256 (hex) of the follow-up token, in the data dir.
 pub const TOKEN_HASH_FILE: &str = "account-switch-followup.sha256";
 
-const ACCOUNT_HEADER: &str = "This session belongs to another account";
+pub(crate) const ACCOUNT_HEADER: &str = "This session belongs to another account";
 const LOGGED_IN_AS: &str = "Logged in as";
 const LIMIT_HEADER: &str = "What do you want to do?";
 const LIMIT_STOP: &str = "Stop and wait for limit to reset";
@@ -182,9 +182,11 @@ fn read_menu(rows: &[&str], numbered: bool) -> Option<Menu> {
     // The LIVE dialog is the last thing drawn: below its footer only the pane's
     // separator rows may follow. Anything else means the dialog is old output
     // that the agent's prompt has already replaced.
+    // That includes the rule that carries the session's title: with a long title
+    // only its last `─` is left (` Voer /opt/projects/…/docs/… ─`, 2.1.346).
     if rows[footer + 1..].iter().any(|l| {
         let t = l.trim();
-        !t.is_empty() && !t.starts_with('─')
+        !t.is_empty() && !t.starts_with('─') && !t.ends_with('─')
     }) {
         return None;
     }
@@ -572,6 +574,23 @@ mod tests {
         assert!(matches!(plan(read_screen(&upper).as_ref(), ACCOUNT), Plan::Choose { caret: 0, target: 2 }));
         let upper_confirm = confirm_screen(1, ACCOUNT).replace("enter to confirm · esc to cancel", "Enter to confirm · Esc to cancel");
         assert!(matches!(plan(read_screen(&upper_confirm).as_ref(), ACCOUNT), Plan::Choose { caret: 1, target: 0 }));
+    }
+
+    /// Live on Strato (2026-12-17, Superadmin): a long session title leaves only
+    /// ` <title>… ─` of the rule under the footer. The dialog is still the live
+    /// one, and the login lens must not read its `Logged in as` as a login.
+    #[test]
+    fn a_rule_carrying_a_long_title_still_ends_the_dialog() {
+        let titled = account_screen(0, ACCOUNT).replace(
+            "──────────────────── Sanne-Support ─\n",
+            " Voer /opt/projects/companies/canary/Superadmin/docs/… ─\n",
+        );
+        assert!(titled.contains("docs/… ─"));
+        assert!(matches!(plan(read_screen(&titled).as_ref(), ACCOUNT), Plan::Choose { caret: 0, target: 2 }));
+        assert!(crate::sessions::login::read_login(&titled).is_none(), "the account dialog is not a login");
+        // Text below the footer that is not a rule still means old output.
+        let old = format!("{titled}❯ next prompt\n");
+        assert!(read_screen(&old).is_none());
     }
 
     #[test]

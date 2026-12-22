@@ -1,4 +1,15 @@
-//! A minimal async **Chrome DevTools Protocol client over a raw WebSocket**.
+//! A minimal async **Chrome DevTools Protocol client over Chrome's debugging pipe**.
+//!
+//! # Transport: `--remote-debugging-pipe`, never a port
+//!
+//! Chrome is launched with `--remote-debugging-pipe`: it reads commands from
+//! fd 3 and writes answers and events to fd 4, each message a JSON text ended
+//! by a NUL byte. Nothing listens on a TCP port. A DevTools port on loopback
+//! (what this module used before) is reachable by EVERY local process, and
+//! the server's Chrome runs outside any jail, so any co-resident process,
+//! including a company session with no browser grant, could drive it to read
+//! local files. The pipe ends live only in this server process and the Chrome
+//! child. The protocol over it is identical, so everything below is unchanged.
 //!
 //! # Why not Playwright / chromiumoxide
 //!
@@ -8,12 +19,12 @@
 //! Shipping a Node runtime inside a single-binary Rust server would be a
 //! significant regression in the product's core promise, and a full CDP crate
 //! would add a large dependency tree for the ~12 commands we actually use. So
-//! this is hand-rolled on **`tokio-tungstenite`, which is already a direct
-//! dependency of this crate** — the connector adds **zero** new crates.
+//! this is hand-rolled on tokio's own pipe I/O: the connector adds **zero** new
+//! crates.
 //!
 //! # Shape
 //!
-//! One WebSocket to the *browser* endpoint, multiplexed three ways:
+//! One pipe pair to the *browser*, multiplexed three ways:
 //!
 //! * **Commands** — `{id, method, params, sessionId?}`. `id` is a process-wide
 //!   monotonic counter; a `oneshot` per in-flight id lives in `pending`.
@@ -49,11 +60,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::{debug, warn};
 
 use super::error::{BrowserError, Result};
@@ -82,7 +92,7 @@ pub struct CdpEvent {
 /// An open CDP connection to the browser endpoint.
 pub struct CdpClient {
     next_id: AtomicI64,
-    outbound: mpsc::UnboundedSender<Message>,
+    outbound: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Value, String>>>>>,
     events: broadcast::Sender<CdpEvent>,
     /// Per flat-mode session: the open JS dialog's `Page.javascriptDialogOpening`
@@ -136,14 +146,70 @@ impl std::fmt::Debug for CdpClient {
 }
 
 impl CdpClient {
-    /// Connect to a browser-level CDP endpoint (`ws://127.0.0.1:<port>/devtools/browser/<id>`).
+    /// Connect to a CDP endpoint over a WebSocket. **Test stubs only**: the
+    /// integration tests' fake Chrome speaks WebSocket. The server's own Chrome
+    /// never listens on a port and is always reached with
+    /// [`over_pipe`](Self::over_pipe). This bridges the socket onto the same
+    /// NUL-framed core, so the stubs exercise the production reader/writer.
+    #[doc(hidden)]
     pub async fn connect(ws_url: &str) -> Result<Arc<Self>> {
-        let (stream, _resp) = tokio_tungstenite::connect_async(ws_url)
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (ws, _resp) = tokio_tungstenite::connect_async(ws_url)
             .await
             .map_err(|e| BrowserError::Transport(format!("connect {ws_url}: {e}")))?;
-        let (mut sink, mut source) = stream.split();
+        let (mut ws_sink, mut ws_source) = ws.split();
+        let (ours, bridge) = tokio::io::duplex(1 << 20);
+        let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge);
+        // socket -> pipe: each text frame becomes JSON + NUL.
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_source.next().await {
+                if let Message::Text(t) = msg {
+                    let mut frame = t.as_bytes().to_vec();
+                    frame.push(0);
+                    if bridge_write.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                } else if let Message::Close(_) = msg {
+                    break;
+                }
+            }
+        });
+        // pipe -> socket: split on NUL, send each as a text frame.
+        tokio::spawn(async move {
+            let mut acc = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = bridge_read.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&chunk[..n]);
+                while let Some(pos) = acc.iter().position(|b| *b == 0) {
+                    let frame: Vec<u8> = acc.drain(..=pos).collect();
+                    let text = String::from_utf8_lossy(&frame[..frame.len() - 1]).into_owned();
+                    if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            let _ = ws_sink.close().await;
+        });
+        let (r, w) = tokio::io::split(ours);
+        Ok(Self::over_pipe(r, w))
+    }
 
-        let (outbound, mut outbox) = mpsc::unbounded_channel::<Message>();
+    /// Speak CDP over Chrome's debugging pipe: `read` is Chrome's fd 4 (its
+    /// output), `write` is Chrome's fd 3 (its input). Messages are JSON texts
+    /// each terminated by a NUL byte, in both directions.
+    pub fn over_pipe<R, W>(read: R, write: W) -> Arc<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut sink = write;
+        let mut source = BufReader::new(read);
+        let (outbound, mut outbox) = mpsc::unbounded_channel::<String>();
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAP);
         let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<_>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -154,11 +220,13 @@ impl CdpClient {
         // needs no lock on the sink.
         let writer = tokio::spawn(async move {
             while let Some(msg) = outbox.recv().await {
-                if sink.send(msg).await.is_err() {
+                let mut frame = msg.into_bytes();
+                frame.push(0);
+                if sink.write_all(&frame).await.is_err() || sink.flush().await.is_err() {
                     break;
                 }
             }
-            let _ = sink.close().await;
+            let _ = sink.shutdown().await;
         });
 
         // Reader: correlates responses, fans out events, and — critically —
@@ -169,19 +237,25 @@ impl CdpClient {
             let dialogs = dialogs.clone();
             let closed = closed.clone();
             tokio::spawn(async move {
-                while let Some(next) = source.next().await {
-                    let text = match next {
-                        Ok(Message::Text(t)) => t,
-                        Ok(Message::Binary(_)) | Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
-                            continue
-                        }
-                        Ok(Message::Close(_)) | Ok(Message::Frame(_)) => break,
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match source.read_until(0, &mut buf).await {
+                        // EOF: Chrome exited or closed its end.
+                        Ok(0) => break,
+                        Ok(_) => {}
                         Err(e) => {
-                            debug!(error = %e, "browser: CDP socket read error");
+                            debug!(error = %e, "browser: CDP pipe read error");
                             break;
                         }
-                    };
-                    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    }
+                    if buf.last() == Some(&0) {
+                        buf.pop();
+                    }
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_slice::<Value>(&buf) else {
                         warn!("browser: undecodable CDP frame");
                         continue;
                     };
@@ -222,7 +296,7 @@ impl CdpClient {
             })
         };
 
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             next_id: AtomicI64::new(1),
             outbound,
             pending,
@@ -230,7 +304,7 @@ impl CdpClient {
             dialogs,
             closed,
             tasks: Mutex::new(vec![reader, writer]),
-        }))
+        })
     }
 
     /// Subscribe to the raw event stream (all targets, all methods).
@@ -344,7 +418,7 @@ impl CdpClient {
         // tungstenite >=0.26 takes Utf8Bytes, not String — the conversion is free
         // (the String is moved into the shared buffer, not re-validated).
         let payload = frame.to_string();
-        if self.outbound.send(Message::Text(payload.into())).is_err() {
+        if self.outbound.send(payload).is_err() {
             self.pending.lock().await.remove(&id);
             return Err(BrowserError::Transport("CDP writer is gone".to_string()));
         }
@@ -390,7 +464,7 @@ impl CdpClient {
             frame["sessionId"] = json!(sid);
         }
         self.outbound
-            .send(Message::Text(frame.to_string().into()))
+            .send(frame.to_string())
             .map_err(|_| BrowserError::Transport("CDP writer is gone".to_string()))
     }
 
@@ -415,13 +489,70 @@ impl CdpClient {
 mod tests {
     use super::*;
 
+    /// The pipe framing, both ways, against a fake Chrome on an in-memory
+    /// duplex: a command goes out as JSON + NUL, an answer and an event come
+    /// back the same way and are routed to the caller and the event stream.
     #[tokio::test]
-    async fn connect_to_a_dead_endpoint_is_a_typed_transport_error() {
-        // Port 1 on loopback: nothing listens, connection is refused fast.
-        let err = CdpClient::connect("ws://127.0.0.1:1/devtools/browser/none")
+    async fn speaks_nul_delimited_json_over_the_pipe() {
+        use tokio::io::AsyncReadExt;
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (our_read, our_write) = tokio::io::split(ours);
+        let (mut chrome_read, mut chrome_write) = tokio::io::split(theirs);
+        let client = CdpClient::over_pipe(our_read, our_write);
+        let mut events = client.subscribe();
+
+        let call = tokio::spawn({
+            let client = client.clone();
+            async move { client.call("Browser.getVersion", json!({})).await }
+        });
+        // Read one NUL-terminated command as Chrome would.
+        let mut got = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            chrome_read.read_exact(&mut b).await.unwrap();
+            if b[0] == 0 {
+                break;
+            }
+            got.push(b[0]);
+        }
+        let cmd: Value = serde_json::from_slice(&got).unwrap();
+        assert_eq!(cmd["method"], json!("Browser.getVersion"));
+        let id = cmd["id"].as_i64().unwrap();
+        // An event and the answer, each NUL-terminated, in one write.
+        let mut out = serde_json::to_vec(&json!({"method":"Target.targetCreated","params":{"x":1}})).unwrap();
+        out.push(0);
+        out.extend(serde_json::to_vec(&json!({"id": id, "result": {"product": "Chrome/1"}})).unwrap());
+        out.push(0);
+        chrome_write.write_all(&out).await.unwrap();
+
+        let answer = call.await.unwrap().unwrap();
+        assert_eq!(answer["product"], json!("Chrome/1"));
+        let ev = events.recv().await.unwrap();
+        assert_eq!(ev.method, "Target.targetCreated");
+    }
+
+    /// Chrome going away (its end of the pipe closes) fails in-flight commands
+    /// promptly instead of hanging, and marks the client closed.
+    #[tokio::test]
+    async fn a_closed_pipe_fails_pending_commands_as_transport_errors() {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let (our_read, our_write) = tokio::io::split(ours);
+        let client = CdpClient::over_pipe(our_read, our_write);
+        let call = tokio::spawn({
+            let client = client.clone();
+            async move { client.call("Browser.getVersion", json!({})).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(theirs);
+        let err = tokio::time::timeout(Duration::from_secs(5), call)
             .await
-            .expect_err("must not connect");
-        assert!(matches!(err, BrowserError::Transport(_)), "got {err:?}");
+            .expect("must not hang")
+            .unwrap()
+            .expect_err("closed pipe");
+        // The reader drains in-flight slots with "CDP socket closed", the same
+        // answer a dead WebSocket used to give.
+        assert!(err.to_string().contains("closed"), "got {err:?}");
+        assert!(client.is_closed());
     }
 
     #[test]

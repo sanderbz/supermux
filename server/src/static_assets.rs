@@ -3,23 +3,32 @@
 //! The built web app (`web/dist`, copied to `server/static` by `scripts/build.sh`
 //! and `build.rs`) is embedded into the binary at compile time via `rust-embed`,
 //! so the single `supermux-server` binary serves the *whole* product — not just
-//! `/api` + `/ws`. Without this layer the deployed binary 404s on `GET /` and
-//! the SPA never receives its auth token.
+//! `/api` + `/ws`. Without this layer the deployed binary 404s on `GET /`.
 //!
-//! **Routes (PUBLIC — no bearer layer).** Mounted on the public router in
+//! **Routes (PUBLIC, no bearer layer).** Mounted on the public router in
 //! `http::router` AFTER the protected `.layer(...)` so no auth middleware wraps
-//! them. The HTML body itself is public; the inline `window._SUPERMUX_AUTH_TOKEN` is
-//! the documented trade-off (token-in-HTML, acceptable because the
-//! server binds 127.0.0.1 + Tailscale and Tailscale provides device auth).
+//! them. Anything that can reach the port can read the shell, so the shell
+//! carries NO credential of any kind.
+//!
+//! **The owner bearer is never in the page.** It used to be spliced in as
+//! `window._SUPERMUX_AUTH_TOKEN` for "trusted owner transports", decided by the
+//! `Host` header alone (and for every request when no human-auth surface was
+//! configured). A reverse proxy in front of the server (Caddy, `tailscale
+//! serve`) makes every request arrive from loopback, and any local process can
+//! send any `Host`, so that splice handed the owner bearer to every local
+//! process, company agent sessions included. The owner now proves themselves
+//! with what they hold: the access key pasted into the web app's login gate
+//! (verified against `/auth/me`, then kept in the browser), or the human-auth
+//! session cookie where that is configured.
 //!
 //!   * `GET /`                — `index.html` with the runtime config injected.
 //!   * `GET /{*path}` fallback — a hashed asset if it exists, else `index.html`
 //!     (SPA client-side routing). `/api/*` and `/ws/*` are denylisted so a
 //!     missing API route still 404s as JSON instead of silently serving HTML.
 //!
-//! **Token injection.** `index.html` carries no placeholder; the served HTML has
-//! an inline
-//! `<script>window._SUPERMUX_AUTH_TOKEN=…;window._SUPERMUX_VERSION=…;window._SUPERMUX_HOME_DIR=…</script>`
+//! **Runtime config injection.** `index.html` carries no placeholder; the served
+//! HTML has an inline
+//! `<script>window._SUPERMUX_VERSION=…;window._SUPERMUX_HOME_DIR=…;window._SUPERMUX_PROJECT_DIR=…</script>`
 //! spliced in immediately before `<div id="root">`, which is where the SPA
 //! (`web/src/env.ts`) reads them. `_SUPERMUX_HOME_DIR` lets the New-session form
 //! pre-fill its working-directory field so a session boots in one click.
@@ -37,8 +46,7 @@
 //! same-origin server), where the native bootstrap script sets it explicitly.
 
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -181,69 +189,19 @@ pub fn compression() -> CompressionLayer<impl Predicate + Clone> {
         .compress_when(DefaultPredicate::new().and(NotForContentType::const_new("font/")))
 }
 
-/// `GET /` — the SPA shell with the runtime config injected.
-async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    serve_index(&state, should_splice_admin_token(&state, &headers))
+/// `GET /`: the SPA shell with the runtime config injected. Identical for
+/// every caller: no header, Host or peer address changes what is served.
+async fn index() -> Response {
+    serve_index()
 }
 
-/// Decide whether the served SPA shell should carry the admin bearer
-/// (`window._SUPERMUX_AUTH_TOKEN`). Returns `true` to splice the token.
+/// Is `host` (a raw `Host` header value) a **trusted owner transport**?
 ///
-/// **Fail-closed allowlist (the P3a CRITICAL escalation fix).** The admin bearer
-/// is the crown jewel and the static-asset router lives OUTSIDE the bearer layer,
-/// so the shell is readable by anyone who can reach a Host that points at this
-/// server. When human-auth is enabled we therefore splice the token ONLY for a
-/// **trusted owner transport** — everything else (company hosts, public hosts,
-/// unknown/forged Hosts, and a missing/unparseable `Host` header) gets a
-/// cookie-only shell with NO token.
-///
-/// Trusted owner transports (see [`is_trusted_owner_transport`]): loopback
-/// (`127.0.0.1` / `::1` / `localhost`, any port), tailnet MagicDNS names
-/// (`*.ts.net`), and any Host explicitly listed in
-/// `config.human_auth.owner_hosts`.
-///
-/// When human-auth is **disabled** this always returns `true`, so token
-/// injection is byte-identical to the pre-P3a behavior (the owner's
-/// tailnet/localhost transport always received the token).
-fn should_splice_admin_token(state: &AppState, headers: &HeaderMap) -> bool {
-    let cfg = state.human_auth_cfg();
-    // No human surface at all ⇒ byte-identical to pre-P3a: always splice the
-    // token (the owner's loopback / tailnet transport always received it).
-    //
-    // CRITICAL: the gate is `human_surface_active()`, NOT `enabled()`. The
-    // zero-config quick-tunnel path deliberately leaves Google UNCONFIGURED
-    // (`enabled()` stays false) while exposing a PUBLIC `*.trycloudflare.com`
-    // host. Gating on `enabled()` here would splice the omniscient owner bearer
-    // into the SPA served on that public host — a full compromise. Once ANY human
-    // surface is live (Google OIDC OR the magic-link invite), the splice becomes
-    // host-restricted to trusted owner transports (loopback / `*.ts.net` /
-    // configured `owner_hosts`) — and a quick-tunnel host is none of those, so no
-    // admin token ever reaches the public host.
-    if !cfg.human_surface_active() {
-        return true;
-    }
-    // Defense-in-depth over the Host check: a request that arrived through a
-    // Cloudflare tunnel ALWAYS carries Cloudflare edge headers (`Cf-Ray`,
-    // `Cf-Connecting-Ip`) — injected at the edge, so a client cannot strip them,
-    // and a genuine loopback/tailnet owner request never has them. Empirically
-    // Cloudflare's edge already 403s any `Host` that doesn't match the tunnel
-    // hostname (so a `Host: localhost` spoof never reaches this origin), but we do
-    // NOT want the owner bearer to depend on that single guarantee: if ANY
-    // Cloudflare edge header is present, the request is public — never splice,
-    // whatever the Host says.
-    if headers.contains_key("cf-ray") || headers.contains_key("cf-connecting-ip") {
-        return false;
-    }
-    match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        Some(host) => is_trusted_owner_transport(&cfg, host),
-        // A missing / HeaderParse-failing `Host` is NOT a recognised owner
-        // transport ⇒ fail closed, withhold the token.
-        None => false,
-    }
-}
-
-/// Is `host` (a raw `Host` header value) a **trusted owner transport** — one
-/// that may receive the admin bearer when human-auth is enabled?
+/// This grants NOTHING by itself: a Host header is chosen by the client, so it
+/// can never stand in for the owner bearer. It is only used to pick which
+/// address the connector-OAuth flow registers as its callback
+/// (`connectors::oauth_code::redirect_base`), on a route that already requires
+/// the owner/admin credential.
 ///
 /// Trusted IFF, after lowercasing + stripping any `:port`:
 ///   * loopback — `127.0.0.1`, `::1` (bracketed `[::1]` in the header), or
@@ -252,8 +210,7 @@ fn should_splice_admin_token(state: &AppState, headers: &HeaderMap) -> bool {
 ///     `supermux-*.tailXXXX.ts.net`); OR
 ///   * an explicit `config.human_auth.owner_hosts` entry.
 ///
-/// Everything else — company hosts, public hosts, unknown/forged Hosts — is
-/// untrusted (no token).
+/// Everything else (company hosts, public hosts, unknown Hosts) is not.
 pub(crate) fn is_trusted_owner_transport(cfg: &crate::config::HumanAuthConfig, host: &str) -> bool {
     let lowered = host.trim().to_ascii_lowercase();
     // Strip the port. IPv6 literals arrive bracketed (`[::1]:8824`); pull the
@@ -280,7 +237,7 @@ pub(crate) fn is_trusted_owner_transport(cfg: &crate::config::HumanAuthConfig, h
 /// The path is read from the request [`Uri`], not a `Path` extractor: a
 /// `.fallback` route has no path pattern, so `Path<String>` would be a
 /// rejection (HTTP 500). The `Uri` always carries the literal request path.
-async fn asset_or_index(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
+async fn asset_or_index(uri: Uri) -> Response {
     let trimmed = uri.path().trim_start_matches('/');
 
     // Denylist the backend route namespaces: a request that fell through to the
@@ -310,13 +267,13 @@ async fn asset_or_index(State(state): State<AppState>, headers: HeaderMap, uri: 
         }
         // Unknown path with no file extension → an SPA client-route; serve the
         // shell so the front-end router can resolve it.
-        None => serve_index(&state, should_splice_admin_token(&state, &headers)),
+        None => serve_index(),
     }
 }
 
 /// Render `index.html` with `window._SUPERMUX_*` runtime config spliced in before
 /// `<div id="root">`.
-fn serve_index(state: &AppState, splice_token: bool) -> Response {
+fn serve_index() -> Response {
     let Some(raw) = Assets::get("index.html") else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -325,19 +282,20 @@ fn serve_index(state: &AppState, splice_token: bool) -> Response {
             .into_response();
     };
     let html = String::from_utf8_lossy(&raw.data);
-    let injected = inject_runtime_config(&html, state, splice_token);
+    let injected = inject_runtime_config(&html);
 
     Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        // The shell must never be cached: the injected token + the hashed-asset
-        // references inside it change per build/token.
+        // The shell must never be cached: the hashed-asset references inside
+        // it change per build.
         .header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")
         .body(Body::from(injected))
         .unwrap()
 }
 
 /// Splice the runtime-config `<script>` in before `<div id="root">`. The SPA
-/// (`web/src/env.ts`) reads `window._SUPERMUX_AUTH_TOKEN` / `_VERSION`.
+/// (`web/src/env.ts`) reads `window._SUPERMUX_VERSION` / `_HOME_DIR` /
+/// `_PROJECT_DIR`. It never carries a credential (see the module docs).
 ///
 /// Deliberately does NOT set `window._SUPERMUX_BASE_URL`: the server-served SPA is
 /// same-origin with its own API, so the SPA must use relative URLs. With the
@@ -346,7 +304,7 @@ fn serve_index(state: &AppState, splice_token: bool) -> Response {
 /// server's `bind` address here would pin every HTTP + SSE request to a fixed
 /// origin and break the app whenever the page is reached via any other host
 /// (localhost, the Tailscale hostname) — a cross-origin CORS failure.
-fn inject_runtime_config(html: &str, state: &AppState, splice_token: bool) -> String {
+fn inject_runtime_config(html: &str) -> String {
     // `_SUPERMUX_HOME_DIR`: the server's home directory. The New-session form
     // pre-fills its working-directory field with this so a session can be
     // created in one click without typing a path. Empty string if unresolved
@@ -367,26 +325,8 @@ fn inject_runtime_config(html: &str, state: &AppState, splice_token: bool) -> St
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
-    // CRITICAL (P3a): the admin bearer is spliced into the shell for EVERY
-    // viewer, and the static-asset router is OUTSIDE the bearer layer. Anyone
-    // who can reach a Host pointing at this server would otherwise read the
-    // omniscient Owner token straight out of the page's JS. So the splice is
-    // FAIL-CLOSED (`should_splice_admin_token`): when human-auth is enabled only
-    // a TRUSTED OWNER TRANSPORT (loopback / `*.ts.net` / configured
-    // `owner_hosts`) carries the token; every other Host — company, public,
-    // unknown/forged, or missing — gets a cookie-only shell and authenticates
-    // via the session cookie + `/auth/me`. When human-auth is disabled the token
-    // is always spliced (byte-identical to pre-P3a).
-    let token_line = if splice_token {
-        format!(
-            "window._SUPERMUX_AUTH_TOKEN={token};",
-            token = json_string(&state.config.auth_token),
-        )
-    } else {
-        String::new()
-    };
     let script = format!(
-        "<script>{token_line}window._SUPERMUX_VERSION={version};window._SUPERMUX_HOME_DIR={home};window._SUPERMUX_PROJECT_DIR={projects};</script>",
+        "<script>window._SUPERMUX_VERSION={version};window._SUPERMUX_HOME_DIR={home};window._SUPERMUX_PROJECT_DIR={projects};</script>",
         version = json_string(env!("CARGO_PKG_VERSION")),
         home = json_string(&home_dir),
         projects = json_string(&projects_dir),
@@ -567,17 +507,16 @@ mod tests {
         assert_eq!(parse_frontend_sha(b"{\"sha\":\"   \"}"), None);
     }
 
-    // ── P3a CRITICAL: withhold the admin bearer on company tunnel hosts ─────────
+    // ── The owner bearer is never in the served shell ─────────────────────────
 
-    use super::{asset_or_index, index, is_trusted_owner_transport};
+    use super::is_trusted_owner_transport;
     use crate::config::{CompanyHost, Config, HumanAuthConfig};
     use crate::state::AppState;
-    use axum::extract::State;
-    use axum::http::{header, HeaderMap, HeaderValue, Uri};
+    use axum::http::header;
 
-    const OWNER_TOKEN: &str = "sk-owner-admin-bearer-secret";
+    const OWNER_TOKEN: &str = "made-up-owner-bearer-for-tests";
     const COMPANY_HOST: &str = "acme.supermux.example";
-    /// A tailnet MagicDNS owner transport (`*.ts.net`) — always trusted.
+    /// A tailnet MagicDNS owner transport (`*.ts.net`).
     const OWNER_HOST: &str = "owner-box.taild681cb.ts.net";
     /// The real strato owner box, to prove the `*.ts.net` rule covers it.
     const TAILNET_OWNER_HOST: &str = "supermux-strato.taild681cb.ts.net";
@@ -587,17 +526,18 @@ mod tests {
     const OWNER_HOST_CFG: &str = "my-owner-box.internal";
     /// A company/untrusted tunnel Host under the configured base domain.
     const COMPANY_UNTRUSTED_HOST: &str = "acme.example.com";
-    /// A PUBLIC zero-config quick-tunnel Host — must NEVER receive the bearer.
+    /// A PUBLIC zero-config quick-tunnel Host.
     const QUICK_TUNNEL_HOST: &str = "calm-frog-1234.trycloudflare.com";
-    /// A random forged/unknown Host — must fail closed.
+    /// A random forged/unknown Host.
     const EVIL_HOST: &str = "evil.example.com";
+    /// An owner host reached through a reverse proxy and listed in `owner_hosts`.
+    const PROXIED_OWNER_HOST: &str = "owner.example";
 
     /// Build an `AppState`; `human_auth` is enabled with a single `company_hosts`
     /// entry for `COMPANY_HOST` when `enable_human_auth` is set, otherwise inert.
     async fn state_with(enable_human_auth: bool) -> (AppState, std::path::PathBuf) {
         let dir = std::env::temp_dir()
             .join(format!("supermux-static-p3a-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
         let human_auth = if enable_human_auth {
             HumanAuthConfig {
                 google_client_id: Some("test-client-id".into()),
@@ -619,37 +559,17 @@ mod tests {
         } else {
             HumanAuthConfig::default()
         };
-        let config = Config {
-            swarm_reaper: Default::default(),
-            data_dir: dir.clone(),
-            bind: "127.0.0.1:0".parse().unwrap(),
-            extra_binds: vec![],
-            tls: Default::default(),
-            auth_token: OWNER_TOKEN.to_string(),
-            provider_defaults: Default::default(),
-            ws: Default::default(),
-            remote_callback_url: None,
-            push_sub: None,
-            github_token: None,
-            statusline_tap: false,
-            isolation_mode: crate::isolation::IsolationMode::BestEffort,
-            company_isolation: Vec::new(),
-            human_auth,
-            extra_origins: Vec::new(),
-        };
-        let pool = crate::db::init(&config).await.expect("init pool");
-        (AppState::new(pool, config), dir)
+        state_from(dir, human_auth).await
     }
 
     /// Build an `AppState` on the ZERO-CONFIG quick-tunnel / invite path:
     /// `invite_enabled()` is true (a public `*.trycloudflare.com` host in
     /// `company_hosts` + the signing keys) but Google is UNCONFIGURED so
-    /// `enabled()` is false. This is exactly the state in which the pre-fix gate
-    /// (`!enabled()`) would have spliced the owner bearer into the public host.
+    /// `enabled()` is false. An older gate (`!enabled()`) spliced the owner
+    /// bearer into the public host in exactly this state.
     async fn invite_only_state() -> (AppState, std::path::PathBuf) {
         let dir = std::env::temp_dir()
             .join(format!("supermux-static-quick-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
         let human_auth = HumanAuthConfig {
             google_client_id: None,
             google_client_secret: None,
@@ -671,6 +591,27 @@ mod tests {
         assert!(!human_auth.enabled(), "Google must be unconfigured on this path");
         assert!(human_auth.invite_enabled(), "the invite surface is live");
         assert!(human_auth.human_surface_active());
+        state_from(dir, human_auth).await
+    }
+
+    /// Production's shape: NO human-auth surface (no Google, no invite keys),
+    /// only an `owner_hosts` entry naming a reverse-proxied owner host.
+    async fn owner_hosts_only_state() -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir()
+            .join(format!("supermux-static-ownerhost-{}", uuid::Uuid::new_v4()));
+        let human_auth = HumanAuthConfig {
+            owner_hosts: vec![PROXIED_OWNER_HOST.into()],
+            ..Default::default()
+        };
+        assert!(!human_auth.human_surface_active());
+        state_from(dir, human_auth).await
+    }
+
+    async fn state_from(
+        dir: std::path::PathBuf,
+        human_auth: HumanAuthConfig,
+    ) -> (AppState, std::path::PathBuf) {
+        std::fs::create_dir_all(&dir).unwrap();
         let config = Config {
             swarm_reaper: Default::default(),
             data_dir: dir.clone(),
@@ -693,12 +634,6 @@ mod tests {
         (AppState::new(pool, config), dir)
     }
 
-    fn headers_with_host(host: &str) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
-        h
-    }
-
     async fn body_of(resp: axum::response::Response) -> String {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -706,221 +641,138 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// A catch-all SPA client-route Uri (no file extension), so `asset_or_index`
-    /// falls through `Assets::get` to the injected shell.
-    fn spa_uri() -> Uri {
-        "/some/spa/route".parse().unwrap()
-    }
-
-    // (a) A company / untrusted Host receives NO admin token — proven through
-    // BOTH entry points: `GET /` (`index`) AND the catch-all fallback
-    // (`asset_or_index` on an SPA client-route). The fallback is a real leak path
-    // because it also serves the injected shell.
-    #[tokio::test]
-    async fn company_host_shell_has_no_admin_token_via_index_and_fallback() {
-        let (state, dir) = state_with(true).await;
-
-        let resp = index(State(state.clone()), headers_with_host(COMPANY_UNTRUSTED_HOST)).await;
-        let html = body_of(resp).await;
-        assert!(
-            !html.contains("_SUPERMUX_AUTH_TOKEN"),
-            "index(): company/untrusted host must NOT leak the admin bearer, got: {html:?}"
-        );
-        assert!(html.contains("_SUPERMUX_VERSION"), "runtime config still injected");
-
-        // Same host, through the fallback catch-all on an SPA route.
-        let resp = asset_or_index(
-            State(state.clone()),
-            headers_with_host(COMPANY_UNTRUSTED_HOST),
-            spa_uri(),
-        )
-        .await;
-        let html = body_of(resp).await;
-        assert!(
-            !html.contains("_SUPERMUX_AUTH_TOKEN"),
-            "asset_or_index() fallback: company/untrusted host must NOT leak the admin bearer"
-        );
-        assert!(html.contains("_SUPERMUX_VERSION"), "runtime config still injected via fallback");
-
-        state.pool.close().await;
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    // (b) A tailnet owner transport (`*.ts.net`, e.g. supermux-strato) STILL
-    // receives the token — the `*.ts.net` rule covers the owner's box.
-    #[tokio::test]
-    async fn tailnet_owner_host_still_carries_the_admin_token() {
-        let (state, dir) = state_with(true).await;
-        for host in [OWNER_HOST, TAILNET_OWNER_HOST] {
-            let resp = index(State(state.clone()), headers_with_host(host)).await;
-            let html = body_of(resp).await;
-            assert!(
-                html.contains("_SUPERMUX_AUTH_TOKEN") && html.contains(OWNER_TOKEN),
-                "tailnet owner host must still receive the token (host={host})"
-            );
+    /// Drive the REAL public router (`router_for`), so the Host header and the
+    /// path go through axum exactly as a socket request would.
+    async fn get_via_router(state: &AppState, path: &str, host: Option<&str>) -> String {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder().uri(path);
+        if let Some(h) = host {
+            req = req.header(header::HOST, h);
         }
-        state.pool.close().await;
-        let _ = std::fs::remove_dir_all(dir);
+        let resp = super::router_for(state.clone())
+            .oneshot(req.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        body_of(resp).await
     }
 
-    // (c) A loopback transport (127.0.0.1, any port) receives the token.
+    // THE REPRODUCER. Human auth OFF (a common self-hosted config: no Google, no
+    // invite surface) and a plain loopback request: any local process could
+    // read the owner bearer out of the page. It must not be there.
     #[tokio::test]
-    async fn loopback_host_carries_the_admin_token() {
-        let (state, dir) = state_with(true).await;
-        let resp = index(State(state.clone()), headers_with_host(LOOPBACK_HOST)).await;
-        let html = body_of(resp).await;
-        assert!(
-            html.contains("_SUPERMUX_AUTH_TOKEN") && html.contains(OWNER_TOKEN),
-            "loopback owner transport must receive the token"
-        );
-        state.pool.close().await;
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    // An explicitly configured `owner_hosts` entry (neither loopback nor
-    // ts.net) also receives the token.
-    #[tokio::test]
-    async fn configured_owner_host_carries_the_admin_token() {
-        let (state, dir) = state_with(true).await;
-        let resp = index(State(state.clone()), headers_with_host(OWNER_HOST_CFG)).await;
-        let html = body_of(resp).await;
-        assert!(
-            html.contains("_SUPERMUX_AUTH_TOKEN") && html.contains(OWNER_TOKEN),
-            "configured owner_hosts entry must receive the token"
-        );
-        state.pool.close().await;
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    // (d) A random unknown / forged Host fails CLOSED — no token, even though it
-    // is not a configured company host either.
-    #[tokio::test]
-    async fn unknown_forged_host_fails_closed_no_token() {
-        let (state, dir) = state_with(true).await;
-        let resp = index(State(state.clone()), headers_with_host(EVIL_HOST)).await;
-        let html = body_of(resp).await;
-        assert!(
-            !html.contains("_SUPERMUX_AUTH_TOKEN"),
-            "unknown/forged host must fail closed (NO token), got: {html:?}"
-        );
-        // Same through the fallback catch-all.
-        let resp = asset_or_index(State(state.clone()), headers_with_host(EVIL_HOST), spa_uri()).await;
-        let html = body_of(resp).await;
-        assert!(
-            !html.contains("_SUPERMUX_AUTH_TOKEN"),
-            "unknown/forged host must fail closed through the fallback too"
-        );
-        state.pool.close().await;
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    // (e) A MISSING Host header fails CLOSED — no token.
-    #[tokio::test]
-    async fn missing_host_header_fails_closed_no_token() {
-        let (state, dir) = state_with(true).await;
-        // `index` with an empty HeaderMap (no Host).
-        let resp = index(State(state.clone()), HeaderMap::new()).await;
-        let html = body_of(resp).await;
-        assert!(
-            !html.contains("_SUPERMUX_AUTH_TOKEN"),
-            "missing Host must fail closed (NO token), got: {html:?}"
-        );
-        // And through the fallback.
-        let resp = asset_or_index(State(state.clone()), HeaderMap::new(), spa_uri()).await;
-        let html = body_of(resp).await;
-        assert!(
-            !html.contains("_SUPERMUX_AUTH_TOKEN"),
-            "missing Host must fail closed through the fallback too"
-        );
-        state.pool.close().await;
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    // (f) Human-auth DISABLED ⇒ the token is spliced for ALL hosts (including a
-    // company host, a forged host, and even a missing Host) — byte-identical to
-    // pre-P3a behavior.
-    #[tokio::test]
-    async fn human_auth_disabled_always_splices_the_token() {
+    async fn loopback_request_with_human_auth_off_gets_no_owner_token() {
         let (state, dir) = state_with(false).await;
-        for host in [COMPANY_HOST, COMPANY_UNTRUSTED_HOST, OWNER_HOST, EVIL_HOST] {
-            let resp = index(State(state.clone()), headers_with_host(host)).await;
-            let html = body_of(resp).await;
-            assert!(
-                html.contains("_SUPERMUX_AUTH_TOKEN") && html.contains(OWNER_TOKEN),
-                "human-auth disabled must always inject the token (host={host})"
-            );
+        let html = get_via_router(&state, "/", Some("127.0.0.1:8824")).await;
+        assert!(html.contains("_SUPERMUX_VERSION"), "the shell itself is served");
+        assert!(
+            !html.contains(OWNER_TOKEN) && !html.contains("_SUPERMUX_AUTH_TOKEN"),
+            "GET / on loopback must not carry the owner bearer"
+        );
+        state.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every Host a local process might send, trusted-looking or not, plus a
+    /// missing Host (`None`).
+    const ALL_HOSTS: &[Option<&str>] = &[
+        Some(LOOPBACK_HOST),
+        Some("127.0.0.1"),
+        Some("localhost"),
+        Some("localhost:8824"),
+        Some("[::1]:8824"),
+        Some(PROXIED_OWNER_HOST),
+        Some(OWNER_HOST),
+        Some(TAILNET_OWNER_HOST),
+        Some(OWNER_HOST_CFG),
+        Some(COMPANY_HOST),
+        Some(COMPANY_UNTRUSTED_HOST),
+        Some(QUICK_TUNNEL_HOST),
+        Some(EVIL_HOST),
+        None,
+    ];
+
+    /// `GET /` and an SPA client route (served by the `asset_or_index` fallback).
+    const SHELL_PATHS: &[&str] = &["/", "/some/spa/route"];
+
+    /// The whole contract, for one configuration: no Host, path or header ever
+    /// gets the owner bearer, and the shell is the same bytes for everyone (so
+    /// nothing about the request can steer what it contains).
+    async fn assert_no_host_gets_the_token(state: &AppState, label: &str) {
+        let reference = get_via_router(state, "/", Some(LOOPBACK_HOST)).await;
+        assert!(reference.contains("_SUPERMUX_VERSION"), "{label}: runtime config still injected");
+        assert!(reference.contains("_SUPERMUX_HOME_DIR"), "{label}: home dir still injected");
+        assert!(reference.contains("_SUPERMUX_PROJECT_DIR"), "{label}: project dir still injected");
+        for path in SHELL_PATHS {
+            for host in ALL_HOSTS {
+                let html = get_via_router(state, path, *host).await;
+                assert!(
+                    !html.contains(OWNER_TOKEN) && !html.contains("_SUPERMUX_AUTH_TOKEN"),
+                    "{label}: {path} with Host {host:?} leaked the owner bearer"
+                );
+                assert_eq!(html, reference, "{label}: {path} with Host {host:?} served a different shell");
+            }
         }
-        // Even a missing Host still gets the token when the feature is off.
-        let resp = index(State(state.clone()), HeaderMap::new()).await;
-        let html = body_of(resp).await;
-        assert!(
-            html.contains("_SUPERMUX_AUTH_TOKEN") && html.contains(OWNER_TOKEN),
-            "human-auth disabled + missing Host must still inject the token"
-        );
+    }
+
+    // Human auth OFF, nothing configured (the old "always splice" branch).
+    #[tokio::test]
+    async fn human_auth_off_no_host_gets_the_token_via_index_or_fallback() {
+        let (state, dir) = state_with(false).await;
+        assert_no_host_gets_the_token(&state, "human auth off").await;
         state.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // ── §7.1 CRITICAL: the quick-tunnel splice hole is closed ───────────────────
-    //
-    // The zero-config quick-tunnel path leaves Google unconfigured, so the OLD
-    // gate (`!cfg.enabled()`) would return `true` and splice the owner bearer into
-    // the SPA on the PUBLIC trycloudflare host = full compromise. With the gate on
-    // `human_surface_active()`, the public quick host gets a cookie-only shell
-    // (NO token) while the owner's loopback transport STILL receives it.
+    // Human auth OFF with an `owner_hosts` entry: a common self-hosted shape.
     #[tokio::test]
-    async fn quick_tunnel_public_host_gets_no_admin_token_but_loopback_still_does() {
-        let (state, dir) = invite_only_state().await;
-
-        // The public quick-tunnel host — NO admin token, via BOTH entry points.
-        let resp = index(State(state.clone()), headers_with_host(QUICK_TUNNEL_HOST)).await;
-        let html = body_of(resp).await;
-        assert!(
-            !html.contains("_SUPERMUX_AUTH_TOKEN"),
-            "public quick-tunnel host must NOT leak the admin bearer, got: {html:?}"
-        );
-        assert!(html.contains("_SUPERMUX_VERSION"), "runtime config still injected");
-        let resp = asset_or_index(
-            State(state.clone()),
-            headers_with_host(QUICK_TUNNEL_HOST),
-            spa_uri(),
-        )
-        .await;
-        let html = body_of(resp).await;
-        assert!(
-            !html.contains("_SUPERMUX_AUTH_TOKEN"),
-            "quick-tunnel host must fail closed through the fallback too"
-        );
-
-        // The owner's loopback transport STILL carries the token (not broken).
-        let resp = index(State(state.clone()), headers_with_host(LOOPBACK_HOST)).await;
-        let html = body_of(resp).await;
-        assert!(
-            html.contains("_SUPERMUX_AUTH_TOKEN") && html.contains(OWNER_TOKEN),
-            "loopback owner transport must still receive the token on the invite path"
-        );
-
+    async fn owner_hosts_only_config_no_host_gets_the_token_via_index_or_fallback() {
+        let (state, dir) = owner_hosts_only_state().await;
+        assert_no_host_gets_the_token(&state, "owner-hosts-only").await;
         state.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // Defense-in-depth: a request carrying a Cloudflare edge header (`Cf-Ray`)
-    // arrived through the tunnel and must NEVER splice the admin token — EVEN if it
-    // spoofs a trusted `Host: localhost`. (Cloudflare's edge already 403s a Host
-    // that doesn't match the tunnel hostname, so this never reaches us in practice,
-    // but the owner bearer must not depend on that single guarantee.)
+    // Human auth ON (Google + a company host + an owner_hosts entry). Before
+    // this change loopback, `*.ts.net` and owner_hosts still got the token here.
     #[tokio::test]
-    async fn cloudflare_edge_header_withholds_the_token_even_with_a_spoofed_local_host() {
+    async fn human_auth_on_no_host_gets_the_token_via_index_or_fallback() {
+        let (state, dir) = state_with(true).await;
+        assert_no_host_gets_the_token(&state, "human auth on").await;
+        state.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The zero-config quick-tunnel / invite path (Google unconfigured, a
+    // public trycloudflare host live). Before this change loopback still got
+    // the token here.
+    #[tokio::test]
+    async fn quick_tunnel_no_host_gets_the_token_via_index_or_fallback() {
         let (state, dir) = invite_only_state().await;
-        for cf in ["cf-ray", "cf-connecting-ip"] {
-            let mut h = headers_with_host(LOOPBACK_HOST); // a trusted-looking Host…
-            h.insert(cf, HeaderValue::from_static("spoofed")); // …but it came via CF.
-            let resp = index(State(state.clone()), h).await;
-            let html = body_of(resp).await;
-            assert!(
-                !html.contains("_SUPERMUX_AUTH_TOKEN"),
-                "a {cf}-bearing request must not get the admin token despite Host: localhost"
-            );
+        assert_no_host_gets_the_token(&state, "quick tunnel").await;
+        state.pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Headers that used to matter (Cloudflare edge markers) and a request that
+    // already presents the owner bearer: none of them put a token in the page.
+    #[tokio::test]
+    async fn no_request_header_puts_the_token_in_the_page() {
+        use tower::ServiceExt;
+        let (state, dir) = state_with(false).await;
+        for (name, value) in [
+            ("cf-ray", "x".to_string()),
+            ("cf-connecting-ip", "127.0.0.1".to_string()),
+            ("x-forwarded-host", PROXIED_OWNER_HOST.to_string()),
+            ("authorization", format!("Bearer {OWNER_TOKEN}")),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri("/")
+                .header(header::HOST, LOOPBACK_HOST)
+                .header(name, value)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let html = body_of(super::router_for(state.clone()).oneshot(req).await.unwrap()).await;
+            assert!(!html.contains("_SUPERMUX_AUTH_TOKEN"), "{name} must not splice a token");
         }
         state.pool.close().await;
         let _ = std::fs::remove_dir_all(dir);

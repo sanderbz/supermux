@@ -6,7 +6,7 @@
 //
 // All endpoints are bearer-protected (same AUTH_TOKEN as the rest of /api).
 
-import { settingsRequest } from './client'
+import { authToken, settingsRequest } from './client'
 
 /** Compile-time identity of the running binary (baked by server/build.rs). */
 export interface VersionInfo {
@@ -100,9 +100,7 @@ export const updatesApi = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(window._SUPERMUX_AUTH_TOKEN
-            ? { Authorization: `Bearer ${window._SUPERMUX_AUTH_TOKEN}` }
-            : {}),
+          ...(authToken() ? { Authorization: `Bearer ${authToken()}` } : {}),
         },
       },
     )
@@ -125,9 +123,7 @@ export const updatesApi = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(window._SUPERMUX_AUTH_TOKEN
-            ? { Authorization: `Bearer ${window._SUPERMUX_AUTH_TOKEN}` }
-            : {}),
+          ...(authToken() ? { Authorization: `Bearer ${authToken()}` } : {}),
         },
       },
     )
@@ -150,7 +146,7 @@ export const updatesApi = {
    *  because EventSource cannot set an Authorization header. */
   progressUrl: (jobId: string): string => {
     const base = (window._SUPERMUX_BASE_URL ?? import.meta.env.BASE_URL).replace(/\/$/, '')
-    const token = window._SUPERMUX_AUTH_TOKEN ?? ''
+    const token = authToken()
     return `${base}/api/update/progress/${encodeURIComponent(jobId)}?_token=${encodeURIComponent(token)}`
   },
 }
