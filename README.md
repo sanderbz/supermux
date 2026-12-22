@@ -271,6 +271,18 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/js
 
 `agent_bin` is also accepted on `POST /api/sessions`. A newer Codex may migrate the state databases in `~/.codex` that older sessions still use; give such a session its own database folder with `-c sqlite_home=<dir>` in its flags. In a company sandbox, keep both under `~/.codex`, which company bots can reach.
 
+### A session that keeps no history
+
+Create a session with `"no_history": true` when its conversation must not stay on this machine (local Claude sessions only, set on create):
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  http://127.0.0.1:8823/api/sessions \
+  -d '{"name": "private", "dir": "/home/you/work", "no_history": true}'
+```
+
+Claude Code then writes no transcript, prompt history or tool-result files. supermux stores no screen preview or archive dump, and deletes the terminal recording when the session is stopped or archived. In return the chat view, preview and recall stay empty, and a restart begins a new conversation. The start of the last prompt you send it is still stored, like for any session.
+
 ### Running Claude as root (containers)
 
 Claude Code refuses to start with bypass permissions (`--dangerously-skip-permissions`, or `--permission-mode bypassPermissions`) when it runs as root, unless `IS_SANDBOX=1` is set. That check is there for a reason: a root shell with no permission prompts can change anything on the machine. supermux leaves it on.

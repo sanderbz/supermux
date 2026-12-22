@@ -504,7 +504,14 @@ impl NativeSession {
         }
         // Belt-and-suspenders: force Claude's transcript persistence on even if
         // some ancestor disabled it. Harmless for providers that ignore it.
-        cmd.env("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE", "1");
+        // A `no_history` session asked for none: its own env carries the off
+        // switch, and then neither this flag nor an inherited one may stand
+        // against it.
+        if env.contains_key(crate::sessions::lifecycle::NO_HISTORY_ENV) {
+            cmd.env_remove("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE");
+        } else {
+            cmd.env("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE", "1");
+        }
         // COMPANY-SESSION CONFINEMENT (companies §4.4). Grant the holder its own
         // spool/socket dir RW so a fully-enforced Landlock jail does not deny it
         // its socket, then move the plan into the pre-exec closure below. `None`

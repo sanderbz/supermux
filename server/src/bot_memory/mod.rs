@@ -360,6 +360,7 @@ mod tests {
             archive_on_stop: 0,
             config_dir: String::new(),
             agent_bin: Default::default(),
+            no_history: Default::default(),
         }
     }
 

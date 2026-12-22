@@ -84,6 +84,7 @@ fn new_session(name: &str, dir: &std::path::Path) -> db::sessions::NewSession {
         archive_on_stop: false,
         config_dir: String::new(),
         agent_bin: Default::default(),
+        no_history: Default::default(),
     }
 }
 
