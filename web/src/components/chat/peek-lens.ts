@@ -1424,10 +1424,18 @@ function draftOn(line: string): string {
 /** The line with its DIM runs dropped — what a human actually typed, on a
  *  capture that carries SGR. Everything CC drew for itself in dim (the 2.1.232
  *  predicted prompt) goes; a typed draft has no SGR 2 on it and survives whole
- *  (`tests/fixtures/tui/composer-draft-ansi.txt`). */
+ *  (`tests/fixtures/tui/composer-draft-ansi.txt`).
+ *
+ *  THE CARET CELL goes with the ghost. CC draws its caret as one INVERSE cell
+ *  on the first letter of the prediction, and that cell is not dim. Left in, it
+ *  read as a one-letter draft (`N`) and every chat send was refused. An inverse
+ *  cell is part of the ghost only when dim text follows it directly. A caret in
+ *  the middle of a typed draft is followed by typed text and keeps its letter.
+ *  A caret at the end of one is a space that `norm` already drops. */
 function undimmed(rawLine: string): string {
-  return parseAnsiLine(rawLine)
-    .filter((s) => !s.dim)
+  const segs = parseAnsiLine(rawLine)
+  return segs
+    .filter((s, i) => !s.dim && !(s.inverse && segs[i + 1]?.dim))
     .map((s) => s.text)
     .join('')
 }

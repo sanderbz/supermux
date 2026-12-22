@@ -36,7 +36,7 @@ import type { WireEntry } from '../components/chat/wire'
 import type { HarnessEvent } from '../lib/api/harness'
 import type { PendingSend } from '../components/chat/pending'
 import type { MentionableSession } from '../components/chat/slash'
-import type { ComposerNotice } from '../components/chat/use-composer'
+import { sendGate, type ComposerNotice } from '../components/chat/use-composer'
 import type { OverlayLine } from '../components/chat/use-receipt-overlay'
 import type { TileSession } from '../components/session-tile/types'
 
@@ -304,6 +304,15 @@ export const BENCH_CAPTURE = [
  * Verbatim rows, so the card the bench draws is built by the SAME lens + registry
  * path the app uses; nothing about this state is hand-assembled.
  */
+/** A clear screen whose composer holds CC's predicted prompt: the caret as an
+ *  INVERSE cell on the first letter, the rest DIM. See
+ *  `chat-a4c-continuity.test.ts`. */
+export const BENCH_GHOST_CAPTURE = [
+  '⏺ Pushed. The export test is green on fix/money.',
+  '',
+  '\u001b[0m❯ \u001b[7mN\u001b[0;2mow tag the release and post the changelog\u001b[0m',
+].join('\n')
+
 export const BENCH_PLAN_CAPTURE = [
   ' Ready to code?',
   '',
@@ -1193,6 +1202,26 @@ export function liveStates(nowMs: number): LiveState[] {
       },
     },
     {
+      id: 'ghost-draft',
+      title: 'Ghost — CC prefilled a predicted prompt; the chat send goes through',
+      board: 'composer ghost caret cell',
+      session: session({
+        name: RELEASE_TRAIN,
+        display_name: 'Release Train',
+        status: 'idle',
+      }),
+      entries: release,
+      composer: {
+        // The pty's composer holds Claude Code's DIM predicted prompt, with CC's
+        // own caret drawn as one INVERSE cell on its first letter. The notice is
+        // DERIVED through the real lens + gate, not pinned: when the caret cell
+        // read as a typed letter, this state showed "The terminal has an unsent
+        // draft `N`" and refused the send.
+        draft: 'and when that lands, tag it',
+        notice: sendGate(readLens(BENCH_GHOST_CAPTURE)).notice,
+      },
+    },
+    {
       id: 'dialog-live',
       title: 'Answerable — the permission card with the keys chat will actually press',
       board: 'board-light.png (choice card) + A4 T7',
@@ -1614,6 +1643,7 @@ export const STATE_IDS = [
   'handoff-failed',
   'schedule-draft',
   'panel',
+  'ghost-draft',
   'dialog-live',
   'answering',
   'plan-approval',

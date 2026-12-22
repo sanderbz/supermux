@@ -340,6 +340,41 @@ describe('the composer ghost (a4c finding 3)', () => {
     expect(lens.composerDraftVerified).toBe(true)
   })
 
+  // THE CURSOR CELL. CC draws its own caret as an INVERSE cell on the first
+  // character of the predicted prompt, and that one cell is not dim. Stripping
+  // dim runs alone left that single letter behind, and the composer refused
+  // every chat send with "the terminal has an unsent draft `N`".
+  const GHOST = 'Now run exactly this one Bash command and nothing else'
+  const composer = (body: string) => `\u001b[0m❯ ${body}\u001b[0m`
+
+  test('the caret cell on the first letter of a ghost is part of the ghost', () => {
+    const lens = readLens(composer(`\u001b[7mN\u001b[0;2m${GHOST.slice(1)}`))
+    expect(lens.composerDraft).toBeNull()
+    expect(lens.composerDraftVerified).toBe(true)
+  })
+
+  test('the same, when the caret cell ends with SGR 27 instead of a reset', () => {
+    const lens = readLens(composer(`\u001b[7mN\u001b[27m\u001b[2m${GHOST.slice(1)}`))
+    expect(lens.composerDraft).toBeNull()
+  })
+
+  test('a typed prefix before an inline ghost completion survives', () => {
+    // `/sta` typed, `tus` suggested: the caret sits on the `t`.
+    const lens = readLens(composer(`/sta\u001b[7mt\u001b[0;2mus`))
+    expect(lens.composerDraft).toBe('/sta')
+    expect(lens.composerDraftVerified).toBe(true)
+  })
+
+  test('a caret INSIDE a typed draft keeps its letter', () => {
+    const lens = readLens(composer(`hal\u001b[7mf\u001b[27m a thought`))
+    expect(lens.composerDraft).toBe('half a thought')
+  })
+
+  test('a caret at the END of a typed draft is not text', () => {
+    const lens = readLens(composer(`half a thought\u001b[7m \u001b[27m`))
+    expect(lens.composerDraft).toBe('half a thought')
+  })
+
   test('on a PLAIN capture the same ghost reads as a draft, marked unverified', () => {
     // The old-server fallback: the text is reported (the guard is not blinded)
     // and the reading admits it cannot tell whose text it is.

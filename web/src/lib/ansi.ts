@@ -49,6 +49,13 @@ export interface AnsiSegment {
    * is unsent text.
    */
   dim: boolean
+  /**
+   * SGR 7 (inverse) was in force for this run. Set only when true. Same reason
+   * as `dim`: Claude Code draws its own caret as an inverse cell, and on the
+   * first letter of the dim predicted prompt that cell is NOT dim. The peek
+   * lens has to know it is the caret and not a letter someone typed.
+   */
+  inverse?: true
 }
 
 // The standard xterm 16-colour palette (normal 0-7, bright 8-15), in the DARK
@@ -282,6 +289,7 @@ export function parseAnsiLine(line: string): AnsiSegment[] {
         text: line.slice(cursor, m.index),
         style: toStyle(state),
         dim: state.dim,
+        ...(state.inverse ? { inverse: true as const } : {}),
       })
     }
     const params = m[1]
@@ -292,7 +300,12 @@ export function parseAnsiLine(line: string): AnsiSegment[] {
     cursor = m.index + m[0].length
   }
   if (cursor < line.length) {
-    segments.push({ text: line.slice(cursor), style: toStyle(state), dim: state.dim })
+    segments.push({
+      text: line.slice(cursor),
+      style: toStyle(state),
+      dim: state.dim,
+      ...(state.inverse ? { inverse: true as const } : {}),
+    })
   }
   // Drop any non-SGR CSI noise that survived inside a segment's text.
   const cleaned = segments.map((s) => ({
