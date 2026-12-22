@@ -178,8 +178,9 @@ export function LoginGate({ onAuthenticated, google = false }: LoginGateProps) {
               className="h-11 w-full rounded-lg border border-input bg-card px-3 text-base outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
             />
             <p id="supermux-access-key-hint" className="text-sm text-muted-foreground">
-              Your access key is in <code className="font-mono text-[13px]">~/.supermux/auth_token</code> on
-              the server.
+              Your access key is in <code className="font-mono text-[13px]">.supermux/auth_token</code> in
+              the home folder of the user supermux runs as, not root&apos;s. A Linux server install:{' '}
+              <code className="font-mono text-[13px]">sudo cat /home/supermux/.supermux/auth_token</code>.
             </p>
             {error && (
               <p
