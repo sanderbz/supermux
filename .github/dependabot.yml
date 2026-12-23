@@ -13,6 +13,16 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # Radix packages share internals. Bumped one by one they pull in second
+      # copies of those, which every first load then downloads (#349, #350).
+      radix:
+        patterns: ["@radix-ui/*"]
+    ignore:
+      # jsdom 31.1+ needs undici's `interceptors.decompress`, which bun has from
+      # 1.5.0. Drop this when CI runs on bun 1.5 (#347).
+      - dependency-name: jsdom
+        versions: [">=31.1.0"]
 
   - package-ecosystem: github-actions
     directory: /
