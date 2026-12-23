@@ -2337,6 +2337,15 @@ mod tests {
         assert!(!resource_matches("not a url", &mcp));
     }
 
+    /// RUSTSEC-2026-0592: `Url::origin()` recursed once per `blob:` prefix and
+    /// overflowed the stack on metadata from a connector's own server.
+    #[test]
+    fn a_nested_blob_resource_does_not_overflow_the_stack() {
+        let mcp = Url::parse("https://app.example.com/api/mcp").unwrap();
+        let nested = format!("{}https://app.example.com/", "blob:".repeat(50_000));
+        assert!(!resource_matches(&nested, &mcp));
+    }
+
     #[test]
     fn as_metadata_validation() {
         let p = prod();

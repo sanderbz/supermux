@@ -3614,6 +3614,22 @@ mod salvage_tests {
         )
     }
 
+    /// RUSTSEC-2026-0650: text nested through serde_json's private RawValue key
+    /// slipped past its depth limit of 128 and overflowed the stack, which
+    /// aborts the process. It must be an ordinary parse result.
+    #[test]
+    fn a_payload_nested_through_raw_value_does_not_overflow_the_stack() {
+        let mut nested = "1".to_string();
+        for _ in 0..200 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let raw = format!(r#"{{"session":"s","event":"post_tool","payload":{nested}}}"#);
+        let _ = serde_json::from_slice::<HookBody>(raw.as_bytes());
+    }
+
     #[test]
     fn a_cut_in_the_response_keeps_the_tool_name_and_input() {
         let raw = capped(&post_tool(r#"{"command":"ls","nested":{"error":1}}"#, 40_000));

@@ -52,4 +52,6 @@ jobs:
       # eslint-plugin-jsx-a11y and vite-plugin-pwa -> workbox-build. Not shipped, and the
       # globs come from our own config, never from user input. No release of those
       # packages accepts the patched majors yet, and forcing them breaks jsx-a11y (minimatch 3 API).
-      - run: bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-3g3m-2fjr-6pw4
+      # GHSA-c859-jr93-m5j4 (minimatch 7.4.0-11.0.7, moderate): minimatch.escape(). Same dev
+      # tooling, and none of our code calls escape(). eslint and glob still ask for minimatch 10.
+      - run: bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-g3hv-75wg-m249 --ignore=GHSA-3g3m-2fjr-6pw4 --ignore=GHSA-c859-jr93-m5j4
