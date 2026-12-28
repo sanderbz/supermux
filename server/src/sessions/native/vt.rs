@@ -216,6 +216,31 @@ impl Vt {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
 
+    /// The sequences that put a fresh terminal in the state a full-screen app
+    /// set up when it started: alt screen, mouse reports, bracketed paste, cursor
+    /// keys. Empty for an app on the main screen. An app sends these once, so a
+    /// replay that no longer reaches back to its start has lost them.
+    pub fn app_modes(&self) -> String {
+        if !self.alt_active() {
+            return String::new();
+        }
+        let mode = self.term.mode();
+        let mut out = String::from("\x1b[?1049h");
+        for (flag, seq) in [
+            (TermMode::MOUSE_REPORT_CLICK, "\x1b[?1000h"),
+            (TermMode::MOUSE_DRAG, "\x1b[?1002h"),
+            (TermMode::MOUSE_MOTION, "\x1b[?1003h"),
+            (TermMode::SGR_MOUSE, "\x1b[?1006h"),
+            (TermMode::BRACKETED_PASTE, "\x1b[?2004h"),
+            (TermMode::APP_CURSOR, "\x1b[?1h"),
+        ] {
+            if mode.contains(flag) {
+                out.push_str(seq);
+            }
+        }
+        out
+    }
+
     /// `#{history_size}` — main-buffer scrollback rows above the viewport, alt
     /// screen included (served from the snapshot).
     pub fn history_size(&self) -> u32 {
