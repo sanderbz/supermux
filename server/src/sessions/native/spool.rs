@@ -319,6 +319,22 @@ pub fn clear_exit(dir: &Path) {
     let _ = std::fs::remove_file(dir.join("exit.tmp"));
 }
 
+/// Remember the running full-screen app's terminal modes ([`super::vt::Vt::app_modes`])
+/// for a replay that starts after the app did. Written by the daemon.
+pub fn write_app_modes(dir: &Path, modes: &str) {
+    let path = dir.join("modes");
+    if modes.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else if let Err(e) = write_private(&path, modes.as_bytes()) {
+        tracing::warn!(path = %path.display(), "native: could not save the terminal modes: {e}");
+    }
+}
+
+/// The modes saved by [`write_app_modes`]; empty when there are none.
+pub fn read_app_modes(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("modes")).unwrap_or_default()
+}
+
 /// The append-only output log. Owned exclusively by the holder — nothing else
 /// writes it, so no cross-process locking is needed.
 ///

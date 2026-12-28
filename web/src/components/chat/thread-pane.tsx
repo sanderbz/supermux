@@ -25,6 +25,7 @@
 import * as React from 'react'
 
 import { useUI } from '@/stores/ui-store'
+import { sessionTitle } from '@/lib/api'
 import type { TileSession } from '@/components/session-tile/types'
 import type { SessionInput } from '@/lib/session-input'
 import type { UseLiveTermResult } from '@/hooks/use-live-term'
@@ -47,9 +48,8 @@ export interface ThreadPaneProps {
   /** The row, as a tile. */
   session: TileSession | null
   /** Chat eligibility — the caller's `useChatRenderer(row)` result (bot mode on
-   *  + kill-switch + local-Claude). An ineligible session never gets here (the
-   *  roster shows its settings page instead), so this is effectively always
-   *  true, but it is threaded so the seam reads the SAME gate everywhere. */
+   *  + kill-switch + provider). False for a provider without a chat view that
+   *  still belongs in the pane (OpenCode): it shows the terminal only. */
   chatOn: boolean
   /** The raw `/send`·`/paste`·`/keys` plane, memoised by the caller. */
   input?: SessionInput
@@ -107,6 +107,14 @@ export function ThreadPane({ name, session, chatOn, input, headerTrailing }: Thr
           {!chatActive && chatOn && (
             <div className="flex h-8 shrink-0 items-center justify-end border-b border-border/60 px-3">
               <RendererSwitch value={renderer ?? 'chat'} onChange={setPref} />
+            </div>
+          )}
+          {/* No chat view (OpenCode): the terminal is the thread, so the pane's
+              own title and settings toggle sit above it, without a switch. */}
+          {!chatOn && (
+            <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
+              <span className="min-w-0 truncate text-[14px] font-medium">{session ? sessionTitle(session) : name}</span>
+              {headerTrailing}
             </div>
           )}
 

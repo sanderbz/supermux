@@ -478,6 +478,8 @@ pub struct ProviderDefaults {
     #[serde(default)]
     pub codex_flags: String,
     #[serde(default)]
+    pub opencode_flags: String,
+    #[serde(default)]
     pub default_model: String,
     /// Host-wide Claude login switch. A directory with one Claude config dir per
     /// login (`<dir>/<label>/`, each usable as `CLAUDE_CONFIG_DIR`) plus a file

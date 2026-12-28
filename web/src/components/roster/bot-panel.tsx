@@ -50,6 +50,7 @@
 import * as React from 'react'
 import { BrowserFeedbackCard, supportsBrowserFeedback } from '../browser-feedback/browser-pairing'
 import { useQuery } from '@tanstack/react-query'
+import { Input } from '@/components/ui/input'
 import {
   ArrowRight,
   Check,
@@ -403,6 +404,29 @@ function ModelPicker({
   const currentLabel = optionLabel(
     options.find((o) => o.value === current) ?? { value: current, label: current },
   )
+
+  if (session?.provider === 'opencode') {
+    return (
+      <Input
+        key={current}
+        defaultValue={current}
+        disabled={pending}
+        placeholder="Default, or provider/model"
+        autoCapitalize="none"
+        spellCheck={false}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur()
+        }}
+        onBlur={(e) => {
+          const next = e.currentTarget.value.trim()
+          if (next === current) return
+          void setModel(name, next).then((restart) => {
+            if (restart) onRestartAdvised()
+          })
+        }}
+      />
+    )
+  }
 
   if (options.length === 0) {
     return (

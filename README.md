@@ -111,6 +111,7 @@ supermux fits if you want all of it on your own server under an open-source lice
 - Live overview with status per session, sorted by who needs you, with custom groups and six sort modes.
 - Chat view and full terminal for every session. The terminal has keys for Claude Code (permission mode, rewind, Esc, Ctrl-C) and an editor that lifts the prompt into a native text field, which is handy on a phone.
 - Claude Code and Codex side by side. Codex installs and logs in on its first start.
+- OpenCode sessions (terminal only), to run agents on other model providers. See [OpenCode](#opencode).
 - Resume any earlier conversation in a folder, and search the prompt history.
 - Uploads by drag and drop or from the phone's file picker (up to 10 GB, resumable); the path lands at Claude's prompt.
 - ⌘K command palette for sessions, slash commands, MCP tools and skills; ⌘1 to ⌘9 to jump between sessions.
@@ -270,6 +271,31 @@ curl -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/js
 ```
 
 `agent_bin` is also accepted on `POST /api/sessions`. A newer Codex may migrate the state databases in `~/.codex` that older sessions still use; give such a session its own database folder with `-c sqlite_home=<dir>` in its flags. In a company sandbox, keep both under `~/.codex`, which company bots can reach.
+
+### OpenCode
+
+An OpenCode session runs [OpenCode](https://opencode.ai) 2.x, installed on first start if it is missing. It has the terminal, status, messages between bots, standing rules and connectors, but no chat view.
+
+Providers and keys live in OpenCode's own config on the machine, so set those up once in `~/.config/opencode/opencode.json`. For example, for an OpenAI-compatible provider:
+
+```json
+{
+  "model": "venice/<model-id>",
+  "providers": {
+    "venice": {
+      "name": "Venice AI",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "https://api.venice.ai/api/v1", "apiKey": "{file:~/.config/opencode/venice.key}" },
+      "models": { "<model-id>": { "modelID": "<model-id>", "limit": { "context": 128000, "output": 16000 } } }
+    }
+  }
+}
+```
+
+- Pick another model for one session with **Model** in the form or `"model": "provider/model"` in the API. Empty uses the model from the config.
+- **Bypass permissions** starts OpenCode with `--auto`. Flags for every OpenCode session go in `opencode_flags` under `[provider_defaults]`.
+- A restart continues the same conversation; a Reset starts a new one.
+- The company sandbox does not open OpenCode's folders yet, so use it for sessions outside a sandboxed company.
 
 ### A session that keeps no history
 

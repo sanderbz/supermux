@@ -123,7 +123,7 @@ export function NewSessionSheet({
   )
 }
 
-type Kind = 'claude' | 'codex'
+type Kind = 'claude' | 'codex' | 'opencode'
 type Step = 'describe' | 'connect'
 
 /** DEV-bench seams (offline screenshots) — start on a given step and feed
@@ -182,12 +182,13 @@ function KindToggle({
   const items: { id: Kind; label: string }[] = [
     { id: 'claude', label: 'Claude' },
     { id: 'codex', label: 'Codex' },
+    { id: 'opencode', label: 'OpenCode' },
   ]
   return (
     <div
       role="group"
       aria-label="Session kind"
-      className="grid grid-cols-2 gap-0.5 rounded-lg bg-muted p-0.5"
+      className="grid grid-cols-3 gap-0.5 rounded-lg bg-muted p-0.5"
     >
       {items.map((it) => {
         const active = value === it.id
@@ -236,7 +237,7 @@ function AgentForm({
   onCreated,
   bench,
 }: {
-  provider: 'claude' | 'codex'
+  provider: Kind
   kind: Kind
   onKindChange: (k: Kind) => void
   botVoiced?: boolean
@@ -385,7 +386,7 @@ function AgentForm({
       // is omitted so the launch/create body stays byte-identical for main bots.
       company_id: companyId ?? undefined,
       bypass_permissions:
-        provider === 'claude' && bypassPermissions ? true : undefined,
+        provider !== 'codex' && bypassPermissions ? true : undefined,
     })
     const sessionName = created?.name ?? slug
 
@@ -618,7 +619,7 @@ function AgentForm({
 
 // ── Step 1: Describe ──────────────────────────────────────────────────────────
 function DescribeStep(props: {
-  provider: 'claude' | 'codex'
+  provider: Kind
   /** The provider (engine) choice + setter — relocated into Advanced as the
    *  "Engine" row (was the hero header toggle). */
   kind: Kind
@@ -823,7 +824,7 @@ function DescribeStep(props: {
                 <div className="flex flex-col gap-1.5">
                   <span className="text-sm font-medium">Engine</span>
                   <KindToggle value={kind} onChange={onKindChange} />
-                  <p className="text-xs text-muted-foreground">Claude (default) or Codex.</p>
+                  <p className="text-xs text-muted-foreground">Claude (default), Codex or OpenCode (terminal only).</p>
                 </div>
 
                 <Field
@@ -932,12 +933,12 @@ function DescribeStep(props: {
                   />
                 </Field>
 
-                {provider === 'claude' && (
+                {provider !== 'codex' && (
                   <CheckCard
                     checked={props.bypassPermissions}
                     onChange={props.setBypassPermissions}
                     title="Bypass permissions"
-                    desc="Claude runs tools without asking. Use only in directories you trust."
+                    desc="The agent runs tools without asking. Use only in directories you trust."
                   />
                 )}
               </div>
@@ -1026,11 +1027,24 @@ function CreateModelPicker({
   value,
   onChange,
 }: {
-  provider: 'claude' | 'codex'
+  provider: Kind
   value: string
   onChange: (v: string) => void
 }) {
   const options = modelOptions(provider)
+  if (provider === 'opencode') {
+    return (
+      <Input
+        id="ns-model"
+        value={value}
+        onChange={(e) => onChange(e.target.value.trim())}
+        placeholder="Default, or provider/model"
+        autoComplete="off"
+        autoCapitalize="none"
+        spellCheck={false}
+      />
+    )
+  }
   if (options.length === 0) {
     return <p className="text-[13px] text-muted-foreground">{provider} runs one model — no selection.</p>
   }

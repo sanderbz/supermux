@@ -216,6 +216,31 @@ impl Vt {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
 
+    /// The sequences that put a fresh terminal in the state a full-screen app
+    /// set up when it started: alt screen, mouse reports, bracketed paste, cursor
+    /// keys. Empty for an app on the main screen. An app sends these once, so a
+    /// replay that no longer reaches back to its start has lost them.
+    pub fn app_modes(&self) -> String {
+        if !self.alt_active() {
+            return String::new();
+        }
+        let mode = self.term.mode();
+        let mut out = String::from("\x1b[?1049h");
+        for (flag, seq) in [
+            (TermMode::MOUSE_REPORT_CLICK, "\x1b[?1000h"),
+            (TermMode::MOUSE_DRAG, "\x1b[?1002h"),
+            (TermMode::MOUSE_MOTION, "\x1b[?1003h"),
+            (TermMode::SGR_MOUSE, "\x1b[?1006h"),
+            (TermMode::BRACKETED_PASTE, "\x1b[?2004h"),
+            (TermMode::APP_CURSOR, "\x1b[?1h"),
+        ] {
+            if mode.contains(flag) {
+                out.push_str(seq);
+            }
+        }
+        out
+    }
+
     /// `#{history_size}` — main-buffer scrollback rows above the viewport, alt
     /// screen included (served from the snapshot).
     pub fn history_size(&self) -> u32 {
@@ -361,7 +386,14 @@ impl Vt {
         let visible = visible.join("\n");
         let (x, y) = self.cursor();
         if self.alt_active() {
-            frame_alt_screen_seed(&history, &visible, x, y)
+            let mut seed = frame_alt_screen_seed(&history, &visible, x, y);
+            // An alt screen has no scrollback: the app scrolls itself, on wheel
+            // reports. Tell a fresh client that this app wants them.
+            let mode = self.term.mode();
+            if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) {
+                seed.push_str("\x1b[?1000h\x1b[?1006h");
+            }
+            seed
         } else {
             frame_primary_seed_with_cursor(&history, &visible, x, y, self.rows() as u32)
         }
@@ -553,6 +585,9 @@ mod tests {
         assert!(seed.contains("main-050"), "main scrollback must precede the alt switch");
 
         // Leaving alt restores the live grid AND the live history path.
+        assert!(!seed.contains("\x1b[?1000h"), "no wheel reports unless the app asked");
+        v.advance(b"\x1b[?1000h\x1b[?1006h");
+        assert!(v.seed().ends_with("\x1b[?1000h\x1b[?1006h"), "the app's wheel mode reaches a new client");
         v.advance(b"\x1b[?1049l");
         assert!(!v.alt_active());
         assert_eq!(v.history_size(), hist_before);

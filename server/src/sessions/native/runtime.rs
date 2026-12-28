@@ -1032,12 +1032,19 @@ impl NativeSession {
         //    the holder below so the pty and the grid agree.
         let want = *lock(&self.requested_size);
         let (cols, rows) = want.unwrap_or((hello.cols, hello.rows));
+        let mut modes = spool::read_app_modes(&self.dir);
         {
             let mut vt = lock(&self.vt);
             if delta {
                 vt.resize(cols, rows);
             } else {
                 *vt = Vt::new(cols, rows);
+                // A tail that starts mid-way misses the switch to the alt screen
+                // and the mouse request the app made at its start. A later
+                // change is in the tail itself, so it still wins.
+                if hello.replay_from > 0 {
+                    vt.advance(modes.as_bytes());
+                }
             }
         }
         let mut replay_left = hello.replay_bytes;
@@ -1074,7 +1081,15 @@ impl NativeSession {
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
                 Ok(Some((proto::OUTPUT, payload))) => {
-                    lock(&self.vt).advance(&payload);
+                    let now = {
+                        let mut vt = lock(&self.vt);
+                        vt.advance(&payload);
+                        vt.app_modes()
+                    };
+                    if now != modes {
+                        spool::write_app_modes(&self.dir, &now);
+                        modes = now;
+                    }
                     // Our position in the holder's spool: replay and live bytes
                     // alike, because both are spool bytes. This is what the next
                     // `ATTACH_FROM` asks to continue from.
@@ -2682,6 +2697,67 @@ Caused by:
             }
         });
         (seen, task)
+    }
+
+    /// A daemon restart rebuilds the grid from the last 8 MiB of output. A
+    /// full-screen app that printed more than that switched to the alt screen and
+    /// asked for the mouse BEFORE that tail, and its clients could not scroll it
+    /// any more. The modes are saved, so the next daemon still knows them.
+    #[tokio::test]
+    async fn a_full_screen_app_keeps_its_modes_when_the_replay_misses_its_start() {
+        let dir = data_dir("modes");
+        let sdir = spool::session_dir(&dir, "modes");
+        std::fs::create_dir_all(&sdir).unwrap();
+        let sock = spool::socket_path(&dir, "modes");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let holder = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            for (from, payload) in [
+                (0u64, &b"\x1b[?1049h\x1b[?1000h\x1b[?1006hSTART"[..]),
+                (9000, &b"\x1b[HTAIL"[..]),
+                (18000, &b"\x1b[?1049lSHELL"[..]),
+            ] {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let (rd, mut wr) = stream.into_split();
+                let hello = proto::Hello {
+                    session: "modes".into(),
+                    pid: std::process::id(),
+                    cols: 80,
+                    rows: 24,
+                    started_at: 4242,
+                    replay_bytes: payload.len() as u64,
+                    spool_total: from + payload.len() as u64,
+                    replay_from: from,
+                    delta: false,
+                    spool_degraded: false,
+                    spool_dropped: 0,
+                };
+                let body = serde_json::to_vec(&hello).unwrap();
+                proto::write_frame(&mut wr, proto::HELLO, &body).await.unwrap();
+                proto::write_frame(&mut wr, proto::OUTPUT, payload).await.unwrap();
+                conns.push((rd, wr));
+            }
+            std::future::pending::<()>().await;
+        });
+        for (text, full_screen) in [("START", true), ("TAIL", true), ("SHELL", false)] {
+            let session = NativeSession::new("modes", &dir);
+            assert!(
+                wait_until!(Duration::from_secs(5), lock(&session.vt).capture_full().contains(text)),
+                "{text} never landed",
+            );
+            let seed = lock(&session.vt).seed();
+            assert_eq!(seed.contains("\x1b[?1049h"), full_screen, "{text}: alt screen");
+            assert_eq!(seed.contains("\x1b[?1000h\x1b[?1006h"), full_screen, "{text}: wheel reports");
+            assert!(
+                wait_until!(Duration::from_secs(5), !spool::read_app_modes(&sdir).is_empty() == full_screen),
+                "{text}: saved modes",
+            );
+            session.stop_pump();
+            crate::sessions::native::forget("modes");
+        }
+        holder.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// DELTA REPLAY, daemon side. A reconnect used to mean "throw the grid away

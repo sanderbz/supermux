@@ -760,7 +760,7 @@ export interface NewSession {
    *  ignoring anything sent here, so we send nothing. For a main/HQ bot it is
    *  the folder to run in (server defaults to `$HOME` when absent). */
   dir?: string
-  provider?: 'claude' | 'codex' | 'shell'
+  provider?: 'claude' | 'codex' | 'opencode' | 'shell'
   desc?: string
   worktree?: boolean
   command?: string
