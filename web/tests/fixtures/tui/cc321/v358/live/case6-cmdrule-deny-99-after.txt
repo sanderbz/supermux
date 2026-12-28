@@ -1,0 +1,75 @@
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work
+
+
+❯ scenario:write:13                                                             
+
+⏺ Write(write13.txt)
+  ⎿  Wrote 1 line to write13.txt
+      1 hello 13
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work
+
+
+❯ scenario:plan:14                                                              
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+────────────────────────────────────────────────────────────────────────────────
+ Ready to code?
+ Here is Claude's plan:
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work
+
+
+❯ scenario:plan:14                                                              
+
+⏺ Updated plan
+  ⎿  /plan to preview
+
+⏺ Approved Claude's plan
+  ⎿  Plan saved to: ~/.claude/plans/scenario-plan-14-parallel-bear.md · /plan to
+     edit
+     Plan: Add hello14.txt
+
+     Context
+
+     The user wants a greeting file in the work dir.
+
+     Steps
+
+     - Create /private/tmp/claude-501/ccv/work/hello14.txt containing hi
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work
+
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work
+
+
+❯ scenario:edit:7                                                               
+
+  Read 1 file (ctrl+o to expand)
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work
+
+
+❯ scenario:bashcmd:16                                                           
+
+⏺ Bash(python3 -c
+      "open('/private/tmp/claude-501/ccv/work/py16.txt','w').write('x')")
+  ⎿  Interrupted · What should Claude do instead?
+
+────────────────────────────────────────────────────────────────────── cc-auto ─
+❯  
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts
