@@ -27,17 +27,33 @@ const MOUSE_TRACKING_MODES = new Set([1000, 1001, 1002, 1003, 1005, 1006, 1015, 
  * Must be called once, right after `new Terminal()`, before any pty bytes are
  * written — registering after a `?1000h` has already been parsed would be too
  * late for that sequence.
+ *
+ * Returns `wheel(rows, send)`: scrolls a full-screen app that asked for mouse
+ * reports. The alternate buffer has no scrollback, so `scrollLines` does nothing
+ * there and the app (OpenCode) scrolls its own transcript on wheel reports. It
+ * returns false when this is not such an app, and the caller scrolls as usual.
  */
-export function disableXtermMouseTracking(term: Terminal): void {
-  const swallowIfMouseMode = (params: (number | number[])[]): boolean => {
+export function disableXtermMouseTracking(term: Terminal) {
+  const on = new Set<number>()
+  const swallowIfMouseMode = (set: boolean) => (params: (number | number[])[]): boolean => {
     // Claude — and every TUI we've observed — emits these ONE mode per CSI, so a
     // single numeric param is the only shape we swallow. A batched DECSET that
     // mixes a mouse mode with anything else falls through to xterm untouched, so
     // we can never eat a non-mouse mode by accident.
     if (params.length !== 1) return false
     const mode = params[0]
-    return typeof mode === 'number' && MOUSE_TRACKING_MODES.has(mode)
+    if (typeof mode !== 'number' || !MOUSE_TRACKING_MODES.has(mode)) return false
+    if (set) on.add(mode)
+    else on.delete(mode)
+    return true
   }
-  term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, swallowIfMouseMode)
-  term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, swallowIfMouseMode)
+  term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, swallowIfMouseMode(true))
+  term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, swallowIfMouseMode(false))
+  return (rows: number, send: (data: string) => void): boolean => {
+    const tracking = on.has(1000) || on.has(1002) || on.has(1003)
+    if (term.buffer.active.type !== 'alternate' || !tracking || !on.has(1006)) return false
+    const at = `${Math.ceil(term.cols / 2)};${Math.ceil(term.rows / 2)}M`
+    if (rows) send(`\x1b[<${rows < 0 ? 64 : 65};${at}`.repeat(Math.min(Math.abs(rows), 10)))
+    return true
+  }
 }

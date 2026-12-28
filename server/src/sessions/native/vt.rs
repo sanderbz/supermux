@@ -361,7 +361,14 @@ impl Vt {
         let visible = visible.join("\n");
         let (x, y) = self.cursor();
         if self.alt_active() {
-            frame_alt_screen_seed(&history, &visible, x, y)
+            let mut seed = frame_alt_screen_seed(&history, &visible, x, y);
+            // An alt screen has no scrollback: the app scrolls itself, on wheel
+            // reports. Tell a fresh client that this app wants them.
+            let mode = self.term.mode();
+            if mode.intersects(TermMode::MOUSE_MODE) && mode.contains(TermMode::SGR_MOUSE) {
+                seed.push_str("\x1b[?1000h\x1b[?1006h");
+            }
+            seed
         } else {
             frame_primary_seed_with_cursor(&history, &visible, x, y, self.rows() as u32)
         }
@@ -553,6 +560,9 @@ mod tests {
         assert!(seed.contains("main-050"), "main scrollback must precede the alt switch");
 
         // Leaving alt restores the live grid AND the live history path.
+        assert!(!seed.contains("\x1b[?1000h"), "no wheel reports unless the app asked");
+        v.advance(b"\x1b[?1000h\x1b[?1006h");
+        assert!(v.seed().ends_with("\x1b[?1000h\x1b[?1006h"), "the app's wheel mode reaches a new client");
         v.advance(b"\x1b[?1049l");
         assert!(!v.alt_active());
         assert_eq!(v.history_size(), hist_before);

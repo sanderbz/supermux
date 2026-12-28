@@ -40,6 +40,8 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Serialize;
 
+use super::opencode;
+
 /// Bytes seen within this window ⇒ the agent is doing something ⇒ `Active`.
 const PTY_ACTIVE_WINDOW: Duration = Duration::from_millis(1500);
 /// Silent for at least this long (and previously known) ⇒ `Idle`.
@@ -711,6 +713,21 @@ impl StatusDetector {
             return Status::Stopped;
         }
 
+        // OpenCode has no hooks and its own screen; none of the banks below apply.
+        // Neither a dialog nor a running turn = at rest (or back at the shell). A
+        // blank capture holds the status, like Codex.
+        if self.provider == opencode::PROVIDER {
+            return if opencode::dialog(capture) {
+                Status::Waiting
+            } else if opencode::busy(capture) {
+                Status::Active
+            } else if capture.trim().is_empty() {
+                self.last_status
+            } else {
+                Status::Idle
+            };
+        }
+
         // ── 0. user-interrupt pre-emption ────────────────────────────────────
         // When the user presses Esc twice in the Claude TUI, the current turn
         // is interrupted and the TUI shows the literal "Interrupted · What
@@ -1070,12 +1087,26 @@ static ANSI_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~
 /// content out of the 6-line tile preview and push a bare prompt off
 /// the end where the IDLE `$`-anchored patterns expect it.
 pub fn prepare_capture(raw: &str) -> String {
+    prepare_lines(raw, CAPTURE_LINES)
+}
+
+/// How many bottom rows the send path reads for `provider`.
+pub fn capture_lines(provider: &str) -> usize {
+    if provider == opencode::PROVIDER { opencode::CAPTURE_LINES } else { CAPTURE_LINES }
+}
+
+/// [`prepare_capture`] with the row count of `provider`.
+pub fn prepare_for(raw: &str, provider: &str) -> String {
+    prepare_lines(raw, capture_lines(provider))
+}
+
+fn prepare_lines(raw: &str, max: usize) -> String {
     let stripped = ANSI_RE.replace_all(raw, "");
     let mut lines: Vec<&str> = stripped.lines().collect();
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
     }
-    let start = lines.len().saturating_sub(CAPTURE_LINES);
+    let start = lines.len().saturating_sub(max);
     lines[start..].join("\n")
 }
 

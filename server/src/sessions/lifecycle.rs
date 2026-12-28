@@ -27,7 +27,7 @@ use crate::files::transport::{FileTransport, LocalFileTransport, SshFileTranspor
 use crate::state::{AppState, SseEvent};
 
 use super::runtime::SessionRuntime;
-use super::pty_state;
+use super::{opencode, pty_state};
 use super::status::{self, Mode};
 use super::tmux::Tmux;
 use super::transport::HostId;
@@ -207,7 +207,7 @@ pub fn scrub_inherited_agent_env() -> Vec<&'static str> {
 /// launch line's `CLAUDE_CONFIG_DIR` export, the Resume picker and recall all
 /// read this predicate, so all three agree on whose transcripts a session owns.
 pub(crate) fn launches_claude(provider: &str) -> bool {
-    !matches!(provider, "codex" | "kimi" | "shell")
+    !matches!(provider, "codex" | "kimi" | "opencode" | "shell")
 }
 
 /// Split a stored `flags` string into words and shell-quote each one for the
@@ -299,10 +299,19 @@ fn quoted_flag_words(flags: &str) -> Vec<String> {
 /// selection and the VALUE is the id the CLI is invoked with. Keeping them
 /// separate lets a friendly label diverge from a versioned id without touching
 /// callers.
-pub(crate) fn resolve_model_flag(provider: &str, model: &str) -> Result<Option<&'static str>, String> {
+pub(crate) fn resolve_model_flag<'a>(provider: &str, model: &'a str) -> Result<Option<&'a str>, String> {
     let model = model.trim();
     if model.is_empty() {
         return Ok(None);
+    }
+    // OpenCode: the models come from the user's own config, so the shape is checked
+    // instead of a list. The value goes into a JSON env var, never on the line.
+    if provider == opencode::PROVIDER {
+        return if opencode::valid_model(model) {
+            Ok(Some(model))
+        } else {
+            Err(format!("model '{model}' is not an OpenCode model id (provider/model)"))
+        };
     }
     // (selection, real --model id). claude aliases already ARE the ids the CLI
     // accepts; codex ids are its accepted model slugs.
@@ -789,6 +798,35 @@ fn build_launch_command(
             // No config-dir export either: Codex does not read CLAUDE_CONFIG_DIR.
             (agent, false, String::new())
         }
+        opencode::PROVIDER => {
+            // `--standalone`: a private server per session. The shared background
+            // server would not see this session's environment.
+            let mut parts = vec!["opencode".to_string(), "--standalone".to_string()];
+            let defaults = config.provider_defaults.opencode_flags.trim();
+            if !defaults.is_empty() {
+                parts.push(defaults.to_string());
+            }
+            parts.extend(quoted_flag_words(&s.flags));
+            if !s.cc_conversation_id.is_empty() {
+                parts.push("--session".to_string());
+                parts.push(shell_escape::unix::escape(std::borrow::Cow::Borrowed(s.cc_conversation_id.as_str())).into_owned());
+            }
+            let opencode = parts.join(" ");
+            // Installed on first use, like Codex. Model, role and connectors arrive
+            // in the environment (`opencode::launch_env`).
+            let agent = format!(
+                "export PATH=\"$PATH:$HOME/.opencode/bin\"; \
+                 if ! command -v opencode >/dev/null 2>&1; then \
+                   printf '\\nOpenCode is not installed; installing it for this user…\\n'; \
+                   _supermux_oc=$(mktemp) && curl -fsSL https://opencode.ai/v2/install -o \"$_supermux_oc\" && bash \"$_supermux_oc\"; \
+                   rm -f \"${{_supermux_oc:-}}\"; hash -r 2>/dev/null || true; \
+                 fi; \
+                 if command -v opencode >/dev/null 2>&1; then {opencode}; \
+                 else printf '\\nOpenCode is unavailable. Install it and retry this session.\\n'; fi"
+            );
+            // Not a `resume_intended` start: there is no resume picker to protect.
+            (agent, false, String::new())
+        }
         // `shell` never reaches this builder, and a RETIRED provider is refused
         // in `start` long before it gets here (see `is_retired_provider`), so
         // this fallback only ever serves Claude rows.
@@ -935,7 +973,10 @@ fn build_launch_command(
 
 /// True once the Claude/Codex TUI prompt is visible.
 fn agent_ui_visible(capture: &str) -> bool {
-    capture.contains('❯') || capture.contains('❱') || capture.contains("? for shortcuts")
+    capture.contains('❯')
+        || capture.contains('❱')
+        || capture.contains("? for shortcuts")
+        || opencode::composer(capture).is_some()
 }
 
 /// AGENT-LEVEL evidence that a provider is actually at the wheel on this pty —
@@ -961,7 +1002,7 @@ pub(super) fn agent_at_the_wheel(capture: &str) -> bool {
 /// QUEUE, so the send guard must treat this as typeable even when the composer
 /// glyph has scrolled out of a short capture.
 fn agent_busy(capture: &str) -> bool {
-    capture.to_lowercase().contains("esc to interrupt")
+    capture.to_lowercase().contains("esc to interrupt") || opencode::busy(capture)
 }
 
 /// LIVE Claude/Codex bottom chrome, read over the WHOLE capture rather than the
@@ -1059,6 +1100,14 @@ fn send_block(capture: &str) -> Option<SendBlock> {
     }
     if let Some(wedge) = pty_state::startup_wedge(capture) {
         return Some(SendBlock::Gate(wedge));
+    }
+    // OpenCode's composer and dialogs exclude each other, and its transcript may
+    // quote any marker below.
+    if opencode::dialog(capture) {
+        return Some(SendBlock::Selection);
+    }
+    if opencode::composer(capture).is_some() {
+        return None;
     }
     let screen = current_screen_tail(capture);
     // A SELECTION SCREEN REFUSES BEFORE ANYTHING ADMITS, whoever drew it. It is
@@ -1473,6 +1522,12 @@ enum ComposerRead {
 /// or NBSP composer outranks transcript echoes. An uncertain visible composer
 /// cannot authorize input; an absent composer is a separate busy-screen case.
 fn read_composer(raw: &str, provider: &str) -> ComposerRead {
+    if provider == opencode::PROVIDER {
+        return match opencode::composer(&status::prepare_for(raw, provider)) {
+            Some(text) => ComposerRead::Text(text),
+            None => ComposerRead::NotVisible,
+        };
+    }
     let visible = without_dim_text(raw);
     let lines: Vec<&str> = visible.lines().collect();
     let raw_lines: Vec<&str> = raw.lines().collect();
@@ -2087,6 +2142,14 @@ async fn wait_for_agent_ready(
     let mut trusted = false;
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        // OpenCode centres its start screen, so the bottom rows can miss it.
+        if rt
+            .capture_screen_ansi()
+            .await
+            .is_ok_and(|raw| opencode::composer(&status::prepare_for(&raw, opencode::PROVIDER)).is_some())
+        {
+            return BootOutcome::Ready;
+        }
         if let Ok(cap) = rt.capture_plain(40).await {
             // Dismiss the first-run BOOT GATES *before* the ready-check. Both the
             // trust dialog and the resume picker draw a numbered menu whose cursor
@@ -2368,7 +2431,8 @@ async fn deliver_prompt(
     provider: &str,
     prompt: &str,
 ) -> Result<Option<bool>, AppError> {
-    send_text_checked(rt, provider, prompt, false).await
+    // OpenCode has no classifier for a transcript echo; its composer decides.
+    send_text_checked(rt, provider, prompt, provider == opencode::PROVIDER).await
 }
 
 /// Agent input is one bracketed paste, followed by a separate submit. Chat
@@ -2398,14 +2462,14 @@ async fn send_text_checked_mode(
         return Ok(None);
     }
 
-    let pre = rt.capture_plain(status::CAPTURE_LINES).await.ok();
+    let pre = rt.capture_plain(status::capture_lines(provider)).await.ok();
     let pre_busy = pre.as_deref().is_some_and(agent_busy);
     // A busy Codex leaves Enter's text in the composer; Tab queues it.
     let mut queue = provider == "codex" && pre.as_deref().is_some_and(codex_turn_running);
 
     if idle_only {
         let raw = rt.capture_screen_ansi().await?;
-        let screen = status::prepare_capture(&raw);
+        let screen = status::prepare_for(&raw, provider);
         if pre_busy || queue || agent_busy(&screen) || send_block(&screen).is_some()
             || composer_text(&raw, provider).as_deref() != Some("") {
             return Err(AppError::Conflict("feedback target changed before input could be written".into()));
@@ -2430,7 +2494,7 @@ async fn send_text_checked_mode(
         let raw = rt.capture_screen_ansi().await.map_err(|_| {
             AppError::Conflict("input was pasted, but the screen could not be checked before submit; open the terminal to recover it".into())
         })?;
-        let screen = status::prepare_capture(&raw);
+        let screen = status::prepare_for(&raw, provider);
         let owned = composer_holds_prompt(&raw, provider, prompt);
         let checked = if owned {
             screen.lines().filter(|l| !line_is_prompt_echo(l, prompt)).collect::<Vec<_>>().join("\n")
@@ -2578,7 +2642,7 @@ fn queued_state(capture: &str, provider: &str, prompt: &str) -> SubmitState {
     match composer_text(capture, provider) {
         Some(text) if text.is_empty() => SubmitState::Submitted,
         Some(_) if composer_holds_prompt(capture, provider, prompt) => {
-            let without_echo = status::prepare_capture(capture)
+            let without_echo = status::prepare_for(capture, provider)
                 .lines()
                 .filter(|l| !line_is_prompt_echo(l, prompt))
                 .collect::<Vec<_>>()
@@ -2594,13 +2658,16 @@ fn queued_state(capture: &str, provider: &str, prompt: &str) -> SubmitState {
 }
 
 fn checked_submit_state(capture: &str, provider: &str, prompt: &str) -> SubmitState {
-    let plain = status::prepare_capture(capture);
+    let plain = status::prepare_for(capture, provider);
     let without_echo = plain
         .lines()
         .filter(|l| !line_is_prompt_echo(l, prompt))
         .collect::<Vec<_>>()
         .join("\n");
-    if agent_busy(&without_echo) || selection_screen(&current_screen_tail(&without_echo)) {
+    if agent_busy(&without_echo)
+        || opencode::dialog(&without_echo)
+        || selection_screen(&current_screen_tail(&without_echo))
+    {
         return SubmitState::Submitted;
     }
     // Never retry into startup gates, a picker, or any unrecognised surface.
@@ -2675,6 +2742,9 @@ fn ends_in_image_extension(word: &str) -> bool {
 /// Missing the Claude form is how a delegation sat unsent behind Max's prompt
 /// (MaxMax, 31 Oct): our own paste read as foreign, so no retry Enter was sent.
 fn paste_placeholder_of(text: &str, provider: &str, prompt: &str) -> bool {
+    if provider == opencode::PROVIDER {
+        return opencode::paste_placeholder_of(text, prompt);
+    }
     if provider == "codex" {
         return text == format!("[Pasted Content {} chars]", prompt.chars().count());
     }
@@ -2704,7 +2774,7 @@ fn paste_placeholder_of(text: &str, provider: &str, prompt: &str) -> bool {
 
 /// Any provider's collapsed-paste placeholder, whoever pasted it.
 fn is_paste_placeholder(text: &str) -> bool {
-    (text.starts_with("[Pasted text #") || text.starts_with("[Pasted Content "))
+    (text.starts_with("[Pasted text #") || text.starts_with("[Pasted Content ") || text.starts_with("[Pasted ~"))
         && text.ends_with(']')
 }
 
@@ -3469,7 +3539,7 @@ async fn start_locked_inner(
     // holds for Codex too: its `-c mcp_servers.*` overrides point at this
     // machine's paths, so a remote Codex session takes the same branch.
     let remote_skips_connectors = s.host_id.is_some()
-        && (launches_claude(&s.provider) || s.provider == "codex")
+        && (launches_claude(&s.provider) || matches!(s.provider.as_str(), "codex" | "opencode"))
         && !crate::db::connectors::grants_for_session(&state.pool, name)
             .await
             .unwrap_or_default()
@@ -3516,6 +3586,31 @@ async fn start_locked_inner(
             if let Some(path) = crate::connectors::browser::mcp::ensure(&state.config.data_dir).await {
                 connector_flags.extend(crate::connectors::browser::mcp::codex_flags(&path));
             }
+        }
+    }
+
+    if s.provider == opencode::PROVIDER {
+        let mut words = Vec::new();
+        // Local only, like the other providers: role file and connectors point at
+        // this machine's paths.
+        let role = if s.host_id.is_none() { write_codex_role_file(&state.config, &s) } else { None };
+        if s.host_id.is_none() {
+            match crate::sessions::connector_config::assemble(state, name).await {
+                Ok(Some(cfg)) => {
+                    words = cfg.launch_flags;
+                    env.extend(cfg.env);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(name = %name, error = %e, "connector launch injection failed; starting without connectors");
+                }
+            }
+        }
+        env.extend(opencode::launch_env(&s.model, role.as_ref().and_then(|p| p.to_str()), &words));
+        // The conversation this session keeps across restarts. A Reset clears it.
+        if s.cc_conversation_id.is_empty() {
+            s.cc_conversation_id = opencode::new_session_id();
+            db::sessions::set_cc_conversation_id(&state.pool, name, &s.cc_conversation_id).await?;
         }
     }
 
@@ -4282,7 +4377,7 @@ pub async fn send_harness_text(
                  message was NOT delivered. Start (or Reset) the session, then resend.",
             )));
         }
-        match rt.capture_plain(status::CAPTURE_LINES).await {
+        match rt.capture_plain(status::capture_lines(&provider)).await {
             Ok(raw) => {
                 pre_busy =
                     agent_busy(&raw) || (provider == "codex" && codex_turn_running(&raw));
@@ -4292,7 +4387,7 @@ pub async fn send_harness_text(
                 // for every screen that failed the guard — including a Claude
                 // question, which is neither, and which is now admitted. See
                 // `send_block`.
-                if let Some(block) = send_block(&status::prepare_capture(&raw)) {
+                if let Some(block) = send_block(&status::prepare_for(&raw, &provider)) {
                     // A collapsed paste in the composer can also hide the footer
                     // (Claude draws its "paste again to expand" hint there), so
                     // a stuck earlier paste reads as NoAgent: name it instead.
@@ -4331,7 +4426,7 @@ pub async fn send_harness_text(
             )),
             // A current busy footer may have no composer at all. A visible but
             // unreadable composer is never empty, even while the agent is busy.
-            ComposerRead::NotVisible if agent_busy(&current_screen_tail(&status::prepare_capture(&raw))) => {},
+            ComposerRead::NotVisible if agent_busy(&current_screen_tail(&status::prepare_for(&raw, &provider))) => {},
             ComposerRead::NotVisible | ComposerRead::Uncertain => return Err(AppError::Conflict(format!(
                 "session '{name}' terminal composer could not be confirmed empty; check it in the terminal before sending another message",
             ))),

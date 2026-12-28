@@ -31,6 +31,7 @@ pub mod lifecycle;
 pub mod login;
 pub mod memory;
 pub mod model_name;
+pub mod opencode;
 pub mod move_company;
 pub mod pty;
 pub mod pty_state;
@@ -898,7 +899,7 @@ fn last_n_lines(capture: &str, n: usize) -> Vec<String> {
 // ── validation helpers ───────────────────────────────────────────────────────
 
 static NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9_.-]+$").unwrap());
-const PROVIDERS: [&str; 3] = ["claude", "codex", "shell"];
+const PROVIDERS: [&str; 4] = ["claude", "codex", "opencode", "shell"];
 
 /// Providers supermux once shipped and has since RETIRED. Their rows still exist
 /// in deployed databases (the `provider` column is free-form TEXT, and the
@@ -1731,8 +1732,9 @@ pub async fn create(state: &AppState, input: CreateInput) -> Result<SessionView,
     // DB write so a poisoned value never becomes a stored row.
     let mut flags = input.flags.unwrap_or_default();
     validate_flags(&flags)?;
-    if input.bypass_permissions.unwrap_or(false) && !flags.contains(lifecycle::BYPASS_FLAG) {
-        flags = format!("{flags} {}", lifecycle::BYPASS_FLAG)
+    let bypass_flag = if provider == opencode::PROVIDER { "--auto" } else { lifecycle::BYPASS_FLAG };
+    if input.bypass_permissions.unwrap_or(false) && !flags.contains(bypass_flag) {
+        flags = format!("{flags} {bypass_flag}")
             .trim()
             .to_string();
     }

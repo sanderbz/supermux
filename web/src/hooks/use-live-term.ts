@@ -997,7 +997,17 @@ export function useLiveTerm(
     // See lib/disable-xterm-mouse.ts for the full why (Claude 2.1.156 ignores the
     // documented CLAUDE_CODE_DISABLE_MOUSE env — so we never set it server-side —
     // and still streams ?1000h/?1002h/…).
-    disableXtermMouseTracking(term)
+    const appWheel = disableXtermMouseTracking(term)
+    let wheelRest = 0
+    term.attachCustomWheelEventHandler((e) => {
+      if (!appWheel(0, sendRaw)) return true
+      wheelRest += e.deltaMode === 1 ? e.deltaY : e.deltaY / 40
+      const rows = Math.trunc(wheelRest)
+      wheelRest -= rows
+      appWheel(rows, sendRaw)
+      e.preventDefault()
+      return false
+    })
     const fit = new FitAddon()
     term.loadAddon(fit)
     // Custom handler (not the default `window.open()`, which an installed iOS
@@ -1087,7 +1097,7 @@ export function useLiveTerm(
         frac = carry
         if (rows === 0) return true
         try {
-          term.scrollLines(rows)
+          if (!appWheel(rows, sendRaw)) term.scrollLines(rows)
         } catch {
           /* disposed between the guard and the call */
           return false
