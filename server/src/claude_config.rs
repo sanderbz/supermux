@@ -631,6 +631,10 @@ fn decision_command(event_token: &str) -> String {
 /// **Robustness.** `--max-time 1` + `|| true` (and `blocking:false` upstream)
 /// guarantee a down/slow supermux-server never stalls a Claude tool call.
 ///
+/// **Outside supermux.** `[ -n "$SUPERMUX_URL" ] || exit 0`, as in the decision
+/// hook: a Claude Code started outside supermux shares this settings file, and
+/// there is nothing to POST to.
+///
 /// **Silence.** `-o /dev/null` discards the server's `{"ok":true}` response
 /// body: a hook's stdout is fed back into Claude's context as a
 /// `hook_success` attachment, so without it every hook fire injected a noise
@@ -673,7 +677,7 @@ fn hook_command(event_token: &str) -> String {
     // reaches the body, and they sit BEFORE `payload` so a truncated payload
     // never costs them (`hooks::salvage_truncated_body` keeps the envelope).
     format!(
-        ": {MARKER}; D=$(head -c 16384); [ -z \"$D\" ] && D='{{}}'; \
+        ": {MARKER}; D=$(head -c 16384); [ -n \"$SUPERMUX_URL\" ] || exit 0; [ -z \"$D\" ] && D='{{}}'; \
          case \"$CLAUDE_CODE_SESSION_ATTENDED\" in 1) A=1;; 0) A=0;; *) A=;; esac; \
          case \"$CLAUDE_CODE_ENTRYPOINT\" in cli) E=cli;; '') E=;; *) E=other;; esac; \
          curl -fsS -o /dev/null --max-time 1 -X POST \
