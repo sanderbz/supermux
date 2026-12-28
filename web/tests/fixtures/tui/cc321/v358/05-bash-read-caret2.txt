@@ -1,0 +1,33 @@
+operator@supermux-host-00 work %  source ~/.zprofile 2>/dev/null; source ~/.bash
+_profile 2>/dev/null; source ~/.profile 2>/dev/null; export EDITOR='/private/tmp
+/claude-501/ccv/d/bin/supermux-edit' VISUAL='/private/tmp/claude-501/ccv/d/bin/s
+upermux-edit'; export PATH='/private/tmp/claude-501/ccv/d/bin':"$PATH":"$HOME/.l
+ocal/bin"; claude --name cc-auto
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/claude-501/ccv/work
+
+
+❯ scenario:bashread                                                             
+
+⏺ Reading 1 file… (ctrl+o to expand)
+  ⎿  $ head -1 /etc/hosts
+
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Show the first line of /etc/hosts
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ head -1 /etc/hosts
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+   1. Yes
+ ❯ 2. Yes, allow reading from /private/etc from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ esc to cancel
+────────────────────────────────────────────────────────────────────── cc-auto ─

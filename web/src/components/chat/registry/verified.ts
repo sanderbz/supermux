@@ -21,6 +21,7 @@ export const CC_VERIFIED_CURRENT = [
   '2.1.331',
   '2.1.332',
   '2.1.346',
+  '2.1.358',
 ] as const
 
 /** The corpus directory of a listed version, relative to `fixtures/tui/cc321/`. */
