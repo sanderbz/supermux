@@ -1679,13 +1679,32 @@ fn line_is_prompt_echo(line: &str, prompt: &str) -> bool {
 /// is. All markers are disjoint from the ready-composer signals
 /// ("Ask Codex to do anything" + the model footer), so the composer never reads
 /// as a picker and a real picker still receives NO injected prompt.
+///
+/// The words alone prove nothing: Claude shows the tip "Run claude --continue or
+/// claude --resume to resume a session" under its spinner, and a transcript can
+/// quote a title. A picker takes the composer's place, so a title with the
+/// agent's own composer or footer BELOW it is text, not an open picker.
 fn at_resume_picker(capture: &str) -> bool {
-    let c = capture.to_lowercase();
-    c.contains("resume a conversation")
-        || c.contains("select a session")
-        || c.contains("conversation to resume")
-        || c.contains("resume a session")
-        || c.contains("resume a previous session")
+    const TITLES: [&str; 5] = [
+        "resume a conversation",
+        "select a session",
+        "conversation to resume",
+        "resume a session",
+        "resume a previous session",
+    ];
+    let rows: Vec<String> = capture.lines().map(str::to_lowercase).collect();
+    let Some(title) = rows.iter().rposition(|l| TITLES.iter().any(|t| l.contains(t))) else {
+        return false;
+    };
+    !rows[title + 1..].iter().any(|l| {
+        let l = l.trim();
+        l == "❯" // Claude's empty composer
+            || l == "›" // Codex's
+            || l.starts_with('⏵') // the mode footer
+            || l.starts_with('⏸')
+            || l.contains("? for shortcuts")
+            || l.contains("esc to interrupt")
+    })
 }
 
 /// Heuristic: is Claude blocking on its first-run "Do you trust the files in
@@ -5433,6 +5452,33 @@ mod agent_ready_heuristics_tests {
         assert!(at_resume_picker("Select a session to resume"));
         assert!(agent_ui_visible("? for shortcuts"));
         assert!(!at_resume_picker("Yes, I trust this folder"));
+    }
+
+    /// Claude's own tip under the spinner names the picker's words. It refused
+    /// every message to a session that was simply working.
+    #[test]
+    fn a_tip_about_resuming_is_not_an_open_picker() {
+        let box_ = "────────────\n❯\u{a0}\n────────────\n";
+        let wide = "✻ Brewing… (12s · ↓ 1.2k tokens)\n  ⎿  Tip: Run claude --continue or claude --resume to resume a session\n\n";
+        let narrow = "✻ Brewing… (12s)\n  ⎿  Tip: Run claude --continue or claude --resume to\n     resume a session\n\n";
+        for tip in [wide, narrow] {
+            for footer in [
+                "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+                "  ⏸ plan mode on (shift+tab to cycle)",
+                "  ? for shortcuts",
+            ] {
+                let screen = format!("{tip}{box_}{footer}\n");
+                assert!(!at_resume_picker(&screen), "{screen}");
+                assert_eq!(send_block(&status::prepare_capture(&screen)), None, "{screen}");
+            }
+        }
+        // A picker opened after that tip is still a picker, also when a listed
+        // conversation is about the footer.
+        let picker = format!(
+            "{wide}{box_}  ⏵⏵ bypass permissions on\nResume a conversation\n❯ 1. Fix bypass permissions  2h ago\n  2. Older chat"
+        );
+        assert!(at_resume_picker(&picker));
+        assert_eq!(send_block(&status::prepare_capture(&picker)), Some(SendBlock::ResumePicker));
     }
 
     /// THE resume-reliability fix: on an INTENDED resume we must never escape the
