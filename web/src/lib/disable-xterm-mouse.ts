@@ -28,10 +28,11 @@ const MOUSE_TRACKING_MODES = new Set([1000, 1001, 1002, 1003, 1005, 1006, 1015, 
  * written — registering after a `?1000h` has already been parsed would be too
  * late for that sequence.
  *
- * Returns `wheel(rows, send)`: scrolls a full-screen app that asked for mouse
- * reports. The alternate buffer has no scrollback, so `scrollLines` does nothing
- * there and the app (OpenCode) scrolls its own transcript on wheel reports. It
- * returns false when this is not such an app, and the caller scrolls as usual.
+ * Returns `wheel(rows, send)` and `click(x, y, send)` for a full-screen app that
+ * asked for mouse reports (OpenCode). The alternate buffer has no scrollback, so
+ * `scrollLines` does nothing there and the app scrolls its own transcript on wheel
+ * reports; its buttons, like the × on a notification, only react to a click. Both
+ * return false when this is not such an app, and the caller acts as usual.
  */
 export function disableXtermMouseTracking(term: Terminal) {
   const on = new Set<number>()
@@ -49,11 +50,36 @@ export function disableXtermMouseTracking(term: Terminal) {
   }
   term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, swallowIfMouseMode(true))
   term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, swallowIfMouseMode(false))
-  return (rows: number, send: (data: string) => void): boolean => {
-    const tracking = on.has(1000) || on.has(1002) || on.has(1003)
-    if (term.buffer.active.type !== 'alternate' || !tracking || !on.has(1006)) return false
-    const at = `${Math.ceil(term.cols / 2)};${Math.ceil(term.rows / 2)}M`
-    if (rows) send(`\x1b[<${rows < 0 ? 64 : 65};${at}`.repeat(Math.min(Math.abs(rows), 10)))
-    return true
+  const wants = () =>
+    term.buffer.active.type === 'alternate' &&
+    (on.has(1000) || on.has(1002) || on.has(1003)) &&
+    on.has(1006)
+  // The middle of the screen, or the first row below a notification that covers
+  // it: OpenCode draws one as a box closed by `┃`, and it swallows the wheel.
+  const wheelRow = () => {
+    const buf = term.buffer.active
+    const middle = Math.ceil(term.rows / 2)
+    for (let row = middle; row <= term.rows; row++) {
+      const line = buf.getLine(buf.viewportY + row - 1)?.translateToString(true) ?? ''
+      if (!/\S.*┃\s*$/.test(line)) return row
+    }
+    return middle
+  }
+  return {
+    wheel(rows: number, send: (data: string) => void): boolean {
+      if (!wants()) return false
+      const at = `${Math.ceil(term.cols / 2)};${wheelRow()}M`
+      if (rows) send(`\x1b[<${rows < 0 ? 64 : 65};${at}`.repeat(Math.min(Math.abs(rows), 10)))
+      return true
+    },
+    click(clientX: number, clientY: number, send: (data: string) => void): boolean {
+      const box = term.element?.querySelector('.xterm-screen')?.getBoundingClientRect()
+      if (!wants() || !box?.width || !box.height) return false
+      const col = Math.floor(((clientX - box.left) / box.width) * term.cols) + 1
+      const row = Math.floor(((clientY - box.top) / box.height) * term.rows) + 1
+      if (col < 1 || col > term.cols || row < 1 || row > term.rows) return false
+      send(`\x1b[<0;${col};${row}M\x1b[<0;${col};${row}m`)
+      return true
+    },
   }
 }
