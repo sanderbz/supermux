@@ -120,8 +120,14 @@ pub fn launch_env(model: &str, role_file: Option<&str>, launch_flags: &[String])
         config.insert("mcp".into(), json!({ "servers": servers }));
     }
     // One conversation per pane, and no sidebar next to the composer: the screen
-    // readers above expect the composer's rows to hold nothing else.
-    let cli = json!({ "tabs": { "mode": "off" }, "session": { "sidebar": "hide" }, "highlights": false });
+    // readers above expect the composer's rows to hold nothing else. One row per
+    // wheel report (the default is three), so a swipe moves the text with the finger.
+    let cli = json!({
+        "tabs": { "mode": "off" },
+        "session": { "sidebar": "hide" },
+        "highlights": false,
+        "scroll": { "speed": 1, "acceleration": false },
+    });
     [
         ("OPENCODE_CONFIG_CONTENT".into(), Value::Object(config).to_string()),
         ("OPENCODE_CLI_CONFIG_CONTENT".into(), cli.to_string()),

@@ -1001,7 +1001,7 @@ export function useLiveTerm(
     let wheelRest = 0
     term.attachCustomWheelEventHandler((e) => {
       if (!appWheel(0, sendRaw)) return true
-      wheelRest += e.deltaMode === 1 ? e.deltaY : e.deltaY / 40
+      wheelRest += e.deltaMode === 1 ? e.deltaY : e.deltaY / 20
       const rows = Math.trunc(wheelRest)
       wheelRest -= rows
       appWheel(rows, sendRaw)
