@@ -989,6 +989,8 @@ export default function GrokRoster() {
   // "Open terminal →" escape to /focus (Phase 1). A TEAM LEAD is no longer among
   // the refusals (Phase 2a): it is a first-class bot.
   const threadEligible = useChatRenderer(threadRow)
+  // OpenCode has no chat view: its pane is the live terminal, in the same place.
+  const threadInPane = threadEligible || threadRow?.provider === 'opencode'
   // The panel's write plane, memoised by name so a roster re-render (the seconds
   // ticker, a sibling row's delta) doesn't hand the chat hooks a fresh input
   // object every frame. `ChatPanel` opens its own chat WS + peek from `name`; this
@@ -1773,7 +1775,7 @@ export default function GrokRoster() {
             </React.Suspense>
           )
         ) : selectedSession ? (
-          paneView === 'thread' && threadEligible ? (
+          paneView === 'thread' && threadInPane ? (
             // THE LIVE THREAD in the right pane — the reused chat renderer, one
             // shell, one composer, no route change. The settings page is one tap
             // away via the header-pill toggle we inject here; the terminal is now
@@ -1818,7 +1820,7 @@ export default function GrokRoster() {
                 name={selectedSession.name}
                 initialTab={paneTab}
                 onOpenThread={openThread}
-                onOpenTerminal={threadEligible ? undefined : openInFocus}
+                onOpenTerminal={threadInPane ? undefined : openInFocus}
                 onNavigate={(n) => navigate(`/focus/${encodeURIComponent(n)}`)}
               />
             </React.Suspense>
