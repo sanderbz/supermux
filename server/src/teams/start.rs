@@ -425,6 +425,9 @@ pub async fn convert_to_team(
             row.provider
         )));
     }
+    // The conversion restarts the session. Refuse before anything is changed when
+    // that would kill a login; the stop below asks again under its own lock.
+    crate::sessions::login::gate_restart(state, name).await?;
     if row.runtime == crate::sessions::runtime::RUNTIME_NATIVE {
         // Agent teams is TMUX-only: Claude Code lands teammates as
         // `tmux split-window` panes (`teammateMode:"tmux"`), and supermux
@@ -466,7 +469,7 @@ pub async fn convert_to_team(
     //    create a fresh tmux session under the same name.
     let tmux = Tmux::new(name);
     if tmux.exists().await.unwrap_or(false) {
-        lifecycle::stop(state, name).await?;
+        lifecycle::stop_sparing_login(state, name).await??;
     }
 
     // 4. Per-session opt-in flag — same mechanism start_team uses, so this lead boots

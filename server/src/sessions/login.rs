@@ -38,7 +38,8 @@
 //! | `/design-login` prints the IDENTICAL prompt string | [`Flow`], disambiguated on the lines above the prompt |
 //! | the field's echo is version-dependent — 2.1.227 masks it, 2.1.233 prints the code back verbatim | success is confirmed from `Login successful`, never from an echo read; and [`is_paste_row`] accepts the field's contents either way |
 
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
@@ -774,6 +775,70 @@ struct Freeze {
     screen_driven: bool,
     /// Consecutive login-free captures seen since the last sighting.
     clean: u8,
+    /// The bare method menu, while that is what the screen shows. It is a login
+    /// dialog with NOTHING to lose yet: no URL, no code, no PKCE verifier.
+    menu: Option<Menu>,
+    /// When someone last ANSWERED the dialog (Enter or a digit). From that
+    /// keystroke on a verifier can exist, several frames before the URL is drawn.
+    picked: Option<Instant>,
+    /// The last dialog seen said `Login successful`: nothing left to protect.
+    done: bool,
+}
+
+/// A bare `Select login method:` menu that is on a session's screen.
+#[derive(Debug, Clone)]
+struct Menu {
+    /// [`bare_menu`]'s reading of it, caret included.
+    print: String,
+    /// Since when neither the menu nor the keyboard moved.
+    idle_since: Instant,
+    /// [`login_expiry`] when the menu appeared; outer `None` until it was read.
+    login_before: Option<Option<i64>>,
+    /// A check is running, or the last one changed nothing; not again before this.
+    next_check: Option<Instant>,
+}
+
+/// How long a menu must be left alone before it may be closed for the user.
+pub const MENU_IDLE: Duration = Duration::from_secs(2 * 60);
+/// After a pick the screen shows no login for a few frames (the CLI is opening a
+/// browser). Nothing may be released or restarted in that gap.
+const PICK_GRACE: Duration = Duration::from_secs(20);
+/// Between two checks of one idle menu. Also the pause after an `Escape`: a CLI that
+/// hangs must not collect several.
+const MENU_RECHECK: Duration = Duration::from_secs(60);
+
+/// Is the LIVE element of this screen the bare method menu? `Some` is its text.
+///
+/// Much stricter than [`read_login`]'s `MethodSelect`, because a yes here can end
+/// in an `Escape`: the dismissal footer must be the last thing on the screen
+/// (only the box rule may follow, so never a composer), the options and the caret
+/// must be drawn, and there may be no URL and no paste field anywhere in the
+/// dialog. Anything unfamiliar reads as `None`, which means "leave it alone".
+pub fn bare_menu(capture: &str) -> Option<String> {
+    if read_login(capture)?.stage != Stage::MethodSelect {
+        return None;
+    }
+    let capture = strip_ansi(capture);
+    let lines: Vec<&str> = capture.lines().collect();
+    let (start, tail) = window(&lines)?;
+    let head = (start..=tail).rev().find(|&i| lines[i].trim() == METHOD_SELECT)?;
+    let foot = (head..=tail).rev().find(|&i| {
+        let t = lines[i].trim();
+        !(t.is_empty() || t.contains("────") || t.ends_with(" ─"))
+    })?;
+    if !lines[foot].trim().eq_ignore_ascii_case("esc to cancel") {
+        return None;
+    }
+    let win = &lines[start..=tail];
+    if win.iter().any(|l| l.contains("://") || l.contains(PASTE_PROMPT)) {
+        return None;
+    }
+    let menu = &lines[head..=foot];
+    let caret = menu.iter().filter(|l| l.trim_start().starts_with('❯')).count();
+    if read_options(menu).len() < 2 || caret != 1 {
+        return None;
+    }
+    Some(menu.iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n"))
 }
 
 static FROZEN: once_cell::sync::Lazy<dashmap::DashMap<String, Freeze>> =
@@ -792,6 +857,9 @@ pub fn freeze(name: &str, reason: &'static str) {
             reason,
             screen_driven: false,
             clean: 0,
+            menu: None,
+            picked: None,
+            done: false,
         },
     );
     tracing::info!(session = %name, reason, "login: supervision frozen");
@@ -811,11 +879,27 @@ pub fn observe(name: &str, capture: &str) {
     // alone matched it only intermittently, so the freeze flapped and a write in
     // a released moment typed into the dialog (strato/Reisposter, 2026-12-12).
     let account_switch = super::account_switch::read_screen(capture).is_some();
-    if read_login(capture).is_some() || account_switch {
+    let login = read_login(capture);
+    let done = login.as_ref().is_some_and(|l| l.stage == Stage::Success);
+    if login.is_some() || account_switch {
+        let print = if account_switch { None } else { bare_menu(capture) };
         match FROZEN.get_mut(name) {
             Some(mut f) => {
                 f.at = Instant::now();
                 f.clean = 0;
+                f.done = done;
+                if done {
+                    f.picked = None;
+                }
+                match (print, f.menu.as_mut()) {
+                    (Some(p), Some(m)) if m.print == p => {}
+                    // The caret moved: someone is at it, but it is the same menu.
+                    (Some(p), Some(m)) => {
+                        m.print = p;
+                        m.idle_since = Instant::now();
+                    }
+                    (p, _) => f.menu = p.map(Menu::new),
+                }
             }
             None => {
                 FROZEN.insert(
@@ -825,6 +909,9 @@ pub fn observe(name: &str, capture: &str) {
                         reason: if account_switch { ACCOUNT_SWITCH_REASON } else { "login on screen" },
                         screen_driven: true,
                         clean: 0,
+                        menu: print.map(Menu::new),
+                        picked: None,
+                        done,
                     },
                 );
                 tracing::info!(session = %name, "login: supervision frozen — a login is on screen");
@@ -833,11 +920,12 @@ pub fn observe(name: &str, capture: &str) {
         return;
     }
     let release = match FROZEN.get_mut(name) {
-        Some(mut f) if f.screen_driven => {
+        Some(mut f) => {
+            f.menu = None;
             f.clean = f.clean.saturating_add(1);
-            f.clean >= CLEAN_TICKS_TO_RELEASE
+            f.screen_driven && f.clean >= CLEAN_TICKS_TO_RELEASE && !f.picked_lately()
         }
-        _ => false,
+        None => false,
     };
     if release {
         unfreeze(name);
@@ -873,6 +961,135 @@ pub fn freeze_reason(name: &str) -> Option<&'static str> {
     FROZEN.get(name).map(|f| f.reason)
 }
 
+impl Menu {
+    fn new(print: String) -> Self {
+        Self {
+            print,
+            idle_since: Instant::now(),
+            login_before: None,
+            next_check: None,
+        }
+    }
+}
+
+impl Freeze {
+    fn picked_lately(&self) -> bool {
+        self.picked.is_some_and(|t| t.elapsed() < PICK_GRACE)
+    }
+}
+
+/// A keystroke is about to reach this session's pty from the terminal view or the
+/// login card. Call it UNDER the session lock and BEFORE the write:
+/// [`close_stale_menu`] decides under that same lock, so it can never send its
+/// `Escape` after a pick it did not know about.
+pub fn note_input(name: &str, data: &str) {
+    let Some(mut f) = FROZEN.get_mut(name) else { return };
+    if let Some(m) = f.menu.as_mut() {
+        m.idle_since = Instant::now();
+    }
+    let named = data.to_ascii_lowercase();
+    // A digit inside an escape sequence (Ctrl+arrow) is not an answer.
+    let digit = !data.contains('\x1b') && data.chars().any(|c| c.is_ascii_digit());
+    // Only while the dialog is drawn: typing on after the login must not keep the
+    // session frozen.
+    if f.clean < CLEAN_TICKS_TO_RELEASE
+        && !f.done
+        && (digit
+            || data.contains(['\r', '\n'])
+            || matches!(named.as_str(), "enter" | "c-m" | "c-j" | "kpenter"))
+    {
+        f.picked = Some(Instant::now());
+    }
+}
+
+/// The login card answers the dialog. On record even if no tick has seen it yet.
+/// Same rule as [`note_input`]: under the session lock, before the write.
+fn note_pick(name: &str) {
+    let mut f = FROZEN.entry(name.to_string()).or_insert_with(|| Freeze {
+        at: Instant::now(),
+        reason: "login on screen",
+        screen_driven: true,
+        clean: 0,
+        menu: None,
+        picked: None,
+        done: false,
+    });
+    f.picked = Some(Instant::now());
+    f.done = false;
+    if let Some(m) = f.menu.as_mut() {
+        m.idle_since = Instant::now();
+    }
+}
+
+/// Is the agent's own input box open at the bottom of this screen? That is a `❯`
+/// row between two rules, unlike the echo of `❯ /login` above a dialog.
+fn composer_open(capture: &str) -> bool {
+    let capture = strip_ansi(capture);
+    let lines: Vec<&str> = capture.lines().collect();
+    let rule = |l: &str| l.contains("────") || l.trim_end().ends_with(" ─");
+    let Some(i) = lines.iter().rposition(|l| is_composer_row(l)) else { return false };
+    i > 0 && rule(lines[i - 1]) && lines[i + 1..].iter().any(|l| rule(l))
+}
+
+/// Is the bare method menu ALL there is on this session: no pick made, so no
+/// link, no code and no verifier that a restart could destroy?
+pub fn menu_only(name: &str) -> bool {
+    is_frozen(name) && FROZEN.get(name).is_some_and(|f| f.menu.is_some() && !f.picked_lately())
+}
+
+/// Would restarting this session now kill a login that is under way? `capture` is
+/// a FRESH read of its screen. Every doubt says yes.
+fn code_live(name: &str, capture: &str) -> bool {
+    if FROZEN.get(name).is_some_and(|f| f.picked_lately()) {
+        return true;
+    }
+    match read_login(capture) {
+        Some(l) => match l.stage {
+            Stage::PastePrompt | Stage::Invalid => true,
+            Stage::Error => l.url.is_some(),
+            // `read_login` reports no URL for the menu, so look for one.
+            Stage::MethodSelect => {
+                let plain = strip_ansi(capture);
+                let lines: Vec<&str> = plain.lines().collect();
+                window(&lines).is_some_and(|(a, b)| reassemble_url(&lines[a..=b]).is_some())
+            }
+            Stage::Success => false,
+        },
+        // No dialog drawn, yet still frozen: the frames between a pick and its URL,
+        // unless the agent is simply back at its input box.
+        None => {
+            is_frozen(name)
+                && freeze_reason(name) != Some(ACCOUNT_SWITCH_REASON)
+                && !composer_open(capture)
+        }
+    }
+}
+
+/// The gate in front of a requested restart. A link or a code in flight refuses;
+/// the bare method menu does not, and neither does a terminal that is gone.
+///
+/// Call it under the session lock that the stop itself runs under (see
+/// `lifecycle::stop_sparing_login`), or a pick can land between the two.
+pub async fn gate_restart(state: &AppState, name: &str) -> Result<(), AppError> {
+    let Ok(rt) = state.runtime_for(name).await else { return Ok(()) };
+    if !rt.alive().await {
+        return Ok(());
+    }
+    // A terminal too wedged to read is when a restart is needed most, so then only
+    // the record counts.
+    let live = match rt.capture_plain(READ_LINES).await {
+        Ok(capture) => code_live(name, &capture),
+        Err(_) => is_frozen(name) && !menu_only(name),
+    };
+    if live {
+        return Err(AppError::Conflict(format!(
+            "session '{name}' has a login link or code in progress — restarting now would \
+             invalidate it. Finish the login or cancel it first"
+        )));
+    }
+    Ok(())
+}
+
 /// The freeze reason for an account-switch screen.
 pub const ACCOUNT_SWITCH_REASON: &str = "account-switch screen on screen";
 
@@ -881,6 +1098,12 @@ pub fn frozen_error(name: &str) -> crate::error::AppError {
     if freeze_reason(name) == Some(ACCOUNT_SWITCH_REASON) {
         return crate::error::AppError::Conflict(format!(
             "session '{name}' shows an account-switch screen: waiting for account-switch-followup; nothing was typed"
+        ));
+    }
+    if menu_only(name) {
+        return crate::error::AppError::Conflict(format!(
+            "session '{name}' has the login menu open, with no login code in progress — \
+             cancel the login or restart the session to free it; nothing was typed"
         ));
     }
     crate::error::AppError::Conflict(format!(
@@ -950,6 +1173,8 @@ pub async fn start(state: &AppState, name: &str, design: bool) -> Result<LoginVi
     freeze(name, if design { "design-login" } else { "login" });
     let lock = state.lock_for(name);
     let _guard = lock.lock().await;
+    // The old input box stays on screen until the dialog is drawn.
+    note_pick(name);
     let cmd = if design { "/design-login" } else { "/login" };
     rt.send_text(cmd).await?;
     super::lifecycle::submit_gap_for(rt.as_ref()).await;
@@ -970,6 +1195,7 @@ pub async fn choose_method(state: &AppState, name: &str, index: usize) -> Result
     let rt = live_runtime(state, name).await?;
     let lock = state.lock_for(name);
     let _guard = lock.lock().await;
+    note_pick(name);
     for _ in 0..index {
         rt.send_key("Down").await?;
     }
@@ -999,6 +1225,8 @@ pub async fn submit_code(
     let rt = live_runtime(state, name).await?;
     let lock = state.lock_for(name);
     let _guard = lock.lock().await;
+    // The exchange that follows draws no dialog for a moment either.
+    note_pick(name);
     if clear {
         rt.send_key("C-u").await.ok();
     }
@@ -1025,6 +1253,7 @@ pub async fn confirm(state: &AppState, name: &str) -> Result<(), AppError> {
     {
         let lock = state.lock_for(name);
         let _guard = lock.lock().await;
+        note_pick(name);
         rt.send_key("Enter").await?;
     }
     unfreeze(name);
@@ -1043,6 +1272,153 @@ pub async fn cancel(state: &AppState, name: &str) -> Result<(), AppError> {
     // died is exactly the freeze nothing else would ever clear.
     unfreeze(name);
     Ok(())
+}
+
+// ── the stale menu ──────────────────────────────────────────────────────────
+
+/// The dir whose login this session's Claude uses, or `None` when that is not
+/// certain.
+fn login_dir(
+    s: &crate::db::sessions::Session,
+    accounts: Option<&Path>,
+    home: &Path,
+) -> Option<PathBuf> {
+    if s.host_id.is_some() || !super::lifecycle::launches_claude(&s.provider) {
+        return None;
+    }
+    if !s.config_dir.trim().is_empty() {
+        return Some(PathBuf::from(s.config_dir.trim()));
+    }
+    let Some(accounts) = accounts else { return Some(home.to_path_buf()) };
+    // The session booted on whatever ACTIVE said THEN. If it was switched since,
+    // today's answer may be another login than the one this process holds.
+    if let Some(t) = modified(&accounts.join(super::claude_account::ACTIVE_FILE)) {
+        let secs = t.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() as i64;
+        if secs >= s.last_started {
+            return None;
+        }
+    }
+    Some(
+        super::claude_account::host_default_config_dir(accounts, home)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf()),
+    )
+}
+
+fn modified(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Until when the login in `dir` is good (ms since the epoch); `None` when there is
+/// no usable login. The file is a CREDENTIAL: this number is all that leaves here,
+/// and it is not logged either.
+///
+/// Deliberately not `claude auth status`: that only says a token is stored, and it
+/// rewrites the file when the token turns out to be expired (seen on 2.1.358).
+fn login_expiry(dir: &Path) -> Option<i64> {
+    let raw = std::fs::read(dir.join(".credentials.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let login = &v["claudeAiOauth"];
+    login["accessToken"].as_str().filter(|t| !t.is_empty())?;
+    login["expiresAt"].as_i64()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(i64::MAX, |d| d.as_millis() as i64)
+}
+
+/// Called every detector tick, after [`observe`]. Costs one map lookup, except on
+/// the first tick of a bare menu (note which login was there) and once it has been
+/// left alone for [`MENU_IDLE`]. The work runs in its own task, never in the tick.
+pub fn tend_stale_menu(state: &AppState, name: &str) {
+    {
+        let Some(mut f) = FROZEN.get_mut(name) else { return };
+        let Some(m) = f.menu.as_mut() else { return };
+        let due = m.login_before.is_none() || m.idle_since.elapsed() >= MENU_IDLE;
+        if !due || m.next_check.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
+        m.next_check = Some(Instant::now() + MENU_RECHECK);
+    }
+    let (state, name) = (state.clone(), name.to_string());
+    tokio::spawn(async move {
+        let Ok(Some(s)) = crate::db::sessions::get(&state.pool, &name).await else { return };
+        let home = crate::claude_tools::atomic::claude_config_dir();
+        let accounts = state.config.provider_defaults.claude_accounts_dir.as_deref();
+        let Some(dir) = login_dir(&s, accounts, &home) else { return };
+        // A team host draws several panes; which one the Escape reaches is not certain.
+        if super::teams::is_team_host(&state, &name).await {
+            return;
+        }
+        if !note_login_before(&name, &dir) {
+            close_stale_menu(&state, &name, &dir).await;
+        }
+    });
+}
+
+/// Record the login that was on disk when this menu appeared. True if this call did.
+fn note_login_before(name: &str, dir: &Path) -> bool {
+    let before = login_expiry(dir);
+    let Some(mut f) = FROZEN.get_mut(name) else { return false };
+    let Some(m) = f.menu.as_mut() else { return false };
+    if m.login_before.is_some() {
+        return false;
+    }
+    m.login_before = Some(before);
+    m.next_check = None;
+    true
+}
+
+/// Close a login menu nobody needs any more: the SAME login was renewed elsewhere
+/// after this menu appeared, and it has not expired.
+///
+/// Closing instead of merely releasing, because a released session still has the
+/// menu drawn: the next prompt's Enter would pick option 1 and start a login
+/// nobody asked for.
+///
+/// The decision is made under the session lock, which every writer in this
+/// process takes (terminal view, login card, sends), on a screen read under that
+/// same lock. A pick is therefore either on record here, or happens after the
+/// `Escape` has landed.
+async fn close_stale_menu(state: &AppState, name: &str, dir: &Path) -> bool {
+    let renewed = |before: Option<i64>| {
+        login_expiry(dir).is_some_and(|e| e > now_ms() && Some(e) != before)
+    };
+    let before = FROZEN.get(name).and_then(|f| f.menu.as_ref().and_then(|m| m.login_before));
+    if !before.is_some_and(renewed) {
+        return false;
+    }
+    let Ok(rt) = live_runtime(state, name).await else { return false };
+    let lock = state.lock_for(name);
+    let _guard = lock.lock().await;
+    let Ok(screen) = rt.capture_plain(READ_LINES).await else { return false };
+    if super::account_switch::read_screen(&screen).is_some() {
+        return false;
+    }
+    let Some(print) = bare_menu(&screen) else { return false };
+    {
+        let Some(mut f) = FROZEN.get_mut(name) else { return false };
+        let same = f.menu.as_ref().is_some_and(|m| {
+            m.print == print
+                && m.idle_since.elapsed() >= MENU_IDLE
+                && m.login_before.is_some_and(renewed)
+        });
+        if !same || f.picked_lately() {
+            return false;
+        }
+        // From here `observe` may release it, also when the card started this login.
+        f.screen_driven = true;
+    }
+    if rt.send_key("Escape").await.is_err() {
+        return false;
+    }
+    // An Enter right behind an Escape would read as Alt+Enter. The freeze itself is
+    // released by `observe`, once the menu is really GONE.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    tracing::info!(session = %name, "login: closed an idle login menu — the same login was renewed elsewhere");
+    true
 }
 
 #[cfg(test)]
@@ -1177,4 +1553,321 @@ https://claude.com/cai/oauth/authorize?code=true&state=qdmN08Ic1LHPEqrasmcGdxuuU
         assert!(!is_frozen(name), "released once the dialog is gone");
     }
 
+    // ── the stale menu ──────────────────────────────────────────────────────
+
+    /// Claude Code 2.1.358: the login expired during a
+    /// scheduled prompt and the menu stood there for three and a half hours.
+    const MENU: &str = "\
+∷ Login expired · Sign in again to continue
+
+❯ /login
+
+────────────────────────────────────────────────────────────
+  Login
+
+  Your login expired. Sign in again to continue.
+
+  Select login method:
+
+  ❯ 1. Claude account with subscription · Individual, Team, or Enterprise
+    2. Anthropic Console account · API usage billing
+    3. 3rd-party platform · Bedrock, Microsoft Foundry, Google Vertex AI
+
+  esc to cancel
+─────────────────────────────────────────────────── my-app ─";
+    const COMPOSER: &str = "❯ /login\n  ⎿  Login interrupted\n\n──── my-app ─\n❯ \n────\n  ⏵⏵ bypass permissions on";
+
+    /// A live terminal showing `screen`, which writes down every key it gets.
+    struct Screen {
+        screen: std::sync::Mutex<String>,
+        keys: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::sessions::runtime::SessionRuntime for Screen {
+        async fn spawn(&self, _d: &Path, _e: &std::collections::HashMap<String, String>, _s: &str) -> anyhow::Result<()> { Ok(()) }
+        async fn alive(&self) -> bool { true }
+        async fn kill(&self) -> anyhow::Result<()> { Ok(()) }
+        async fn send_text(&self, t: &str) -> anyhow::Result<()> { self.keys.lock().unwrap().push(t.into()); Ok(()) }
+        async fn send_key(&self, k: &str) -> anyhow::Result<()> { self.keys.lock().unwrap().push(k.into()); Ok(()) }
+        async fn paste(&self, t: &str, _b: bool) -> anyhow::Result<()> { self.keys.lock().unwrap().push(t.into()); Ok(()) }
+        async fn resize(&self, _c: u16, _r: u16) -> anyhow::Result<()> { Ok(()) }
+        async fn capture_plain(&self, _l: usize) -> anyhow::Result<String> { Ok(self.screen.lock().unwrap().clone()) }
+        async fn capture_ansi(&self, _l: usize) -> anyhow::Result<String> { self.capture_plain(0).await }
+        async fn capture_screen_ansi(&self) -> anyhow::Result<String> { self.capture_plain(0).await }
+        async fn capture_full(&self) -> anyhow::Result<String> { self.capture_plain(0).await }
+        async fn seed(&self) -> anyhow::Result<String> { self.capture_plain(0).await }
+        async fn history_window(&self, _e: i64, _c: u32) -> anyhow::Result<crate::sessions::runtime::HistoryWindow> { anyhow::bail!("no history") }
+        async fn history_meta(&self) -> (u32, u16) { (0, 80) }
+        async fn pane_pid(&self) -> anyhow::Result<Option<u32>> { Ok(None) }
+        async fn dead(&self) -> anyhow::Result<bool> { Ok(false) }
+        async fn shell_is_foreground(&self) -> Option<bool> { None }
+    }
+
+    struct Rig { state: AppState, term: std::sync::Arc<Screen>, dir: PathBuf, name: &'static str }
+
+    impl Rig {
+        /// A session whose screen shows `screen`, observed once, with its own login dir.
+        async fn new(name: &'static str, screen: &str) -> Rig {
+            let dir = std::env::temp_dir().join(format!("supermux-login-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("login")).unwrap();
+            let config = crate::config::Config {
+                data_dir: dir.clone(),
+                bind: "127.0.0.1:0".parse().unwrap(),
+                extra_binds: vec![],
+                tls: Default::default(),
+                auth_token: "test-token".to_string(),
+                provider_defaults: Default::default(),
+                ws: Default::default(),
+                swarm_reaper: Default::default(),
+                remote_callback_url: None,
+                push_sub: None,
+                github_token: None,
+                statusline_tap: false,
+                isolation_mode: crate::isolation::IsolationMode::BestEffort,
+                company_isolation: Vec::new(),
+                human_auth: Default::default(),
+                extra_origins: Vec::new(),
+            };
+            let pool = crate::db::init(&config).await.unwrap();
+            let state = AppState::new(pool, config);
+            crate::db::sessions::insert_minimal(&state.pool, name, "/tmp", "claude").await.unwrap();
+            let term = std::sync::Arc::new(Screen { screen: std::sync::Mutex::new(screen.into()), keys: Default::default() });
+            state.session_runtimes.insert(name.into(), term.clone());
+            unfreeze(name);
+            observe(name, screen);
+            Rig { state, term, dir, name }
+        }
+        fn show(&self, screen: &str) { *self.term.screen.lock().unwrap() = screen.into(); observe(self.name, screen); }
+        /// Nobody touched the menu for over two minutes; the login it found is noted.
+        fn leave_alone(&self) {
+            note_login_before(self.name, &self.dir.join("login"));
+            let mut f = FROZEN.get_mut(self.name).unwrap();
+            f.picked = None;
+            if let Some(m) = f.menu.as_mut() {
+                m.idle_since = Instant::now() - MENU_IDLE - Duration::from_secs(1);
+            }
+        }
+        /// A login in `dir` that expires `secs` from now.
+        fn login(&self, dir: &str, token: &str, secs: i64) {
+            std::fs::create_dir_all(self.dir.join(dir)).unwrap();
+            let v = serde_json::json!({"claudeAiOauth": {"accessToken": token, "expiresAt": now_ms() + secs * 1000}});
+            std::fs::write(self.dir.join(dir).join(".credentials.json"), v.to_string()).unwrap();
+        }
+        fn renew(&self, dir: &str) { self.login(dir, "t", 3600) }
+        async fn close(&self) -> bool { close_stale_menu(&self.state, self.name, &self.dir.join("login")).await }
+        fn keys(&self) -> Vec<String> { self.term.keys.lock().unwrap().clone() }
+    }
+    impl Drop for Rig {
+        fn drop(&mut self) { unfreeze(self.name); let _ = std::fs::remove_dir_all(&self.dir); }
+    }
+
+    #[tokio::test]
+    async fn an_idle_menu_closes_once_its_login_was_renewed_elsewhere() {
+        let r = Rig::new("menu-renewed", MENU).await;
+        r.login("login", "old", -60);
+        r.leave_alone();
+        r.renew("login");
+        FROZEN.get_mut(r.name).unwrap().screen_driven = false; // the card opened it
+        assert!(r.close().await);
+        assert_eq!(r.keys(), ["Escape"]);
+        assert!(is_frozen(r.name), "writes stay out until the menu is really gone");
+        r.show(COMPOSER);
+        r.show(COMPOSER);
+        assert!(!is_frozen(r.name), "and then the session is free");
+    }
+
+    #[tokio::test]
+    async fn an_idle_menu_stays_while_its_login_was_not_renewed() {
+        let r = Rig::new("menu-not-renewed", MENU).await;
+        r.renew("login");
+        r.leave_alone();
+        assert!(!r.close().await, "the login that was there when the menu appeared");
+        // Something else in the file changed (an MCP token): still the same login.
+        let f = r.dir.join("login/.credentials.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        v["mcpOAuth"] = serde_json::json!({"x": 1});
+        std::fs::write(&f, v.to_string()).unwrap();
+        assert!(!r.close().await, "another key in the file changed");
+        r.login("login", "t", -5);
+        assert!(!r.close().await, "changed, but expired");
+        r.login("login", "", 3600);
+        assert!(!r.close().await, "changed, but signed out");
+        std::fs::remove_file(&f).unwrap();
+        assert!(!r.close().await, "no login at all");
+        assert!(r.keys().is_empty() && is_frozen(r.name));
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_was_just_touched_stays() {
+        let r = Rig::new("menu-touched", MENU).await;
+        r.leave_alone();
+        r.renew("login");
+        note_input(r.name, "\x1b[B");
+        assert!(!r.close().await);
+        assert!(r.keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_link_or_code_in_progress_is_never_closed() {
+        let r = Rig::new("code-live", MENU).await;
+        r.leave_alone();
+        r.renew("login");
+        // The record still says idle menu, the screen has moved on to the code.
+        *r.term.screen.lock().unwrap() = CC233_PASTE.into();
+        assert!(!r.close().await);
+
+        // A pick goes first while the close waits for the lock, and the CLI has not
+        // redrawn yet: only the keystroke tells. Through the real terminal writer.
+        *r.term.screen.lock().unwrap() = MENU.into();
+        let lock = r.state.lock_for(r.name);
+        let held = lock.lock().await;
+        let (st, name) = (r.state.clone(), r.name);
+        let pick = tokio::spawn(async move { crate::ws::press_for_test(&st, name, "Enter").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (st, dir) = (r.state.clone(), r.dir.join("login"));
+        let close = tokio::spawn(async move { close_stale_menu(&st, name, &dir).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        pick.await.unwrap();
+        assert!(!close.await.unwrap());
+        assert_eq!(r.keys(), ["Enter"], "no Escape behind the pick");
+
+        // The same through the login card.
+        r.leave_alone();
+        choose_method(&r.state, r.name, 0).await.unwrap();
+        assert!(!r.close().await);
+        assert_eq!(r.keys(), ["Enter", "Enter"]);
+    }
+
+    #[tokio::test]
+    async fn another_login_being_renewed_changes_nothing() {
+        let r = Rig::new("menu-other-login", MENU).await;
+        r.login("login", "old", -60);
+        r.leave_alone();
+        r.renew("icloud");
+        assert!(!r.close().await);
+        assert!(r.keys().is_empty() && is_frozen(r.name));
+        assert!(close_stale_menu(&r.state, r.name, &r.dir.join("icloud")).await, "its own login would close it");
+    }
+
+    #[tokio::test]
+    async fn a_pick_between_the_restart_and_the_stop_is_spared() {
+        let r = Rig::new("restart-race", MENU).await;
+        let lock = r.state.lock_for(r.name);
+        let held = lock.lock().await;
+        let (st, name) = (r.state.clone(), r.name);
+        let pick = tokio::spawn(async move { crate::ws::press_for_test(&st, name, "Enter").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = r.state.clone();
+        let restart = tokio::spawn(async move { crate::sessions::lifecycle::restart(&st, name).await.map(|_| ()) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        pick.await.unwrap();
+        assert!(restart.await.unwrap().is_err());
+        assert_eq!(r.keys(), ["Enter"], "the login was not stopped");
+    }
+
+    #[test]
+    fn typing_on_after_the_login_does_not_keep_it_frozen() {
+        let name = "typing-on";
+        unfreeze(name);
+        observe(name, CC233_PASTE);
+        note_input(name, "\r");
+        assert!(FROZEN.get(name).unwrap().picked_lately());
+        observe(name, "  Login successful. Press Enter to continue…");
+        note_input(name, "\r");
+        assert!(!FROZEN.get(name).unwrap().picked_lately(), "nor does the Enter on that screen");
+        observe(name, COMPOSER);
+        note_input(name, "fix 3 things\r");
+        observe(name, COMPOSER);
+        assert!(!is_frozen(name));
+    }
+
+    #[tokio::test]
+    async fn an_explicit_login_that_was_left_does_not_block_a_restart() {
+        let r = Rig::new("explicit-left", COMPOSER).await;
+        start(&r.state, r.name, false).await.unwrap();
+        assert!(gate_restart(&r.state, r.name).await.is_err(), "the dialog is still to come");
+        FROZEN.get_mut(r.name).unwrap().picked = None;
+        assert!(gate_restart(&r.state, r.name).await.is_ok(), "back at the input box");
+        *r.term.screen.lock().unwrap() = "❯ /login\n\n  Opening your browser".into();
+        assert!(gate_restart(&r.state, r.name).await.is_err(), "the echo of /login is not an input box");
+    }
+
+    #[tokio::test]
+    async fn a_restart_passes_the_bare_menu_but_never_a_code() {
+        let r = Rig::new("restart-gate", MENU).await;
+        assert!(gate_restart(&r.state, r.name).await.is_ok());
+        assert!(menu_only(r.name));
+        assert!(format!("{:?}", frozen_error(r.name)).contains("no login code in progress"));
+
+        note_input(r.name, "\r");
+        assert!(gate_restart(&r.state, r.name).await.is_err(), "just picked, URL not drawn yet");
+        assert!(!menu_only(r.name));
+        r.show("  Opening your browser");
+        r.show("  Opening your browser");
+        r.show("  Opening your browser");
+        assert!(is_frozen(r.name), "the gap before the URL does not release the freeze");
+
+        r.show(CC233_PASTE);
+        r.leave_alone();
+        assert!(gate_restart(&r.state, r.name).await.is_err());
+        let e = crate::sessions::lifecycle::restart(&r.state, r.name).await.err().expect("refused");
+        assert!(format!("{e:?}").contains("login link or code"));
+        assert!(format!("{:?}", frozen_error(r.name)).contains("is signing in"));
+        assert!(r.keys().is_empty(), "the refused restart typed nothing");
+
+        r.show(COMPOSER);
+        r.show(COMPOSER);
+        assert!(gate_restart(&r.state, r.name).await.is_ok(), "no login left");
+    }
+
+    #[test]
+    fn only_a_live_untouched_menu_counts_as_bare() {
+        assert!(bare_menu(MENU).is_some());
+        assert!(bare_menu(CC233_PASTE).is_none());
+        assert!(bare_menu(&format!("{MENU}\n❯ \n────\n  ⏵⏵ auto mode on")).is_none(), "quoted above a composer");
+        assert!(bare_menu(&MENU.replace("  esc to cancel\n", "")).is_none());
+        assert!(bare_menu(&MENU.replace("  Login\n", "  https://claude.com/cai/oauth/authorize?x=1\n")).is_none());
+        let moved = MENU.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+        assert_ne!(bare_menu(&moved).unwrap(), bare_menu(MENU).unwrap());
+    }
+
+    #[test]
+    fn a_moving_caret_restarts_the_idle_clock_but_not_the_menu() {
+        let name = "menu-caret";
+        unfreeze(name);
+        observe(name, MENU);
+        let old = Instant::now() - MENU_IDLE - Duration::from_secs(5);
+        { let mut f = FROZEN.get_mut(name).unwrap(); let m = f.menu.as_mut().unwrap(); m.idle_since = old; m.login_before = Some(Some(7)); };
+        observe(name, MENU);
+        assert_eq!(FROZEN.get(name).unwrap().menu.as_ref().unwrap().idle_since, old);
+        observe(name, &MENU.replace("❯ 1.", "  1.").replace("  2.", "❯ 2."));
+        { let f = FROZEN.get(name).unwrap(); let m = f.menu.as_ref().unwrap(); assert!(m.idle_since > old); assert_eq!(m.login_before, Some(Some(7))); }
+        unfreeze(name);
+    }
+
+    #[tokio::test]
+    async fn the_login_dir_is_the_sessions_own_or_unknown() {
+        let t = std::env::temp_dir().join(format!("supermux-logindir-{}", uuid::Uuid::new_v4()));
+        let (home, acc) = (t.join("home"), t.join("acc"));
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::create_dir_all(acc.join("gmail")).unwrap();
+        std::os::unix::fs::symlink(home.join("projects"), acc.join("gmail/projects")).unwrap();
+        std::fs::write(acc.join("ACTIVE"), "gmail").unwrap();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let r = Rig::new("login-dir", MENU).await;
+        let mut s = crate::db::sessions::get(&r.state.pool, r.name).await.unwrap().unwrap();
+        s.last_started = now + 60;
+        assert_eq!(login_dir(&s, None, &home), Some(home.clone()));
+        assert_eq!(login_dir(&s, Some(&acc), &home), Some(acc.join("gmail")));
+        s.last_started = now - 60;
+        assert_eq!(login_dir(&s, Some(&acc), &home), None, "ACTIVE was switched after this session booted");
+        s.config_dir = "/x/icloud".into();
+        assert_eq!(login_dir(&s, Some(&acc), &home), Some("/x/icloud".into()));
+        s.provider = "codex".into();
+        assert_eq!(login_dir(&s, Some(&acc), &home), None);
+        let _ = std::fs::remove_dir_all(t);
+    }
 }
