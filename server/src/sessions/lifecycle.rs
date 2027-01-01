@@ -3857,7 +3857,24 @@ async fn start_locked_inner(
 pub async fn stop(state: &AppState, name: &str) -> Result<(), AppError> {
     let lock = state.lock_for(name);
     let _guard = lock.lock().await;
+    stop_locked(state, name).await
+}
 
+/// The stop half of every RESTART: refused while a login link or code is in
+/// progress. Asked under the same lock the stop holds, so a method picked in
+/// between is either seen here or comes after. The outer `Err` is that refusal;
+/// the inner result is the stop's own.
+pub async fn stop_sparing_login(
+    state: &AppState,
+    name: &str,
+) -> Result<Result<(), AppError>, AppError> {
+    let lock = state.lock_for(name);
+    let _guard = lock.lock().await;
+    super::login::gate_restart(state, name).await?;
+    Ok(stop_locked(state, name).await)
+}
+
+async fn stop_locked(state: &AppState, name: &str) -> Result<(), AppError> {
     let s = require_session(state, name).await?;
 
     // Drop the session's shared-browser context (connectors::browser) — BEFORE
@@ -4960,7 +4977,7 @@ pub async fn restart(state: &AppState, name: &str) -> Result<StartResult, AppErr
     // A stop on an already-stopped session is not an error here: the user asked
     // for the END STATE ("be running again"), and refusing because it was
     // already down would make the button fail exactly when it is most needed.
-    if let Err(e) = stop(state, name).await {
+    if let Err(e) = stop_sparing_login(state, name).await? {
         tracing::debug!(name = %name, error = %e, "restart: stop was a no-op or failed; starting anyway");
     }
     start(state, name, None).await
@@ -5208,7 +5225,7 @@ async fn relaunch_for_bypass(
     // 3. Stop the running agent (best-effort: a not-running session just starts).
     if let Ok(rt) = state.runtime_for(name).await {
         if rt.alive().await {
-            stop(state, name).await?;
+            stop_sparing_login(state, name).await??;
         }
     }
 

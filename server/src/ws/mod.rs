@@ -1304,6 +1304,12 @@ async fn input_drain_loop(
     }
 }
 
+/// One named key through the real input path, for tests of who may write when.
+#[cfg(test)]
+pub(crate) async fn press_for_test(state: &AppState, name: &str, key: &str) {
+    apply_one(state, name, None, Apply::Ctrl(ClientMsg::Key { data: key.into() })).await;
+}
+
 /// Cap for the per-session last-prompt buffer. Sized at 2× the DB cap
 /// (`db::sessions::LAST_SEND_TEXT_MAX_CHARS`) so a long paste survives intact up
 /// to that cap with a little slack; the cap only exists to bound memory if a
@@ -1474,6 +1480,14 @@ async fn apply_one(state: &AppState, name: &str, lead_pane_id: Option<&str>, op:
     };
     let lock = state.lock_for(name);
     let _guard = lock.lock().await;
+    // On record before it is written, under the lock the stale-menu close takes.
+    match &op {
+        Apply::Text(text) => sessions::login::note_input(name, text),
+        Apply::Ctrl(ClientMsg::Input { data } | ClientMsg::Key { data }) => {
+            sessions::login::note_input(name, data)
+        }
+        Apply::Ctrl(_) => {}
+    }
     let res = match (lead_pane_id, rt) {
         (Some(lp), _) => {
             let tmux = Tmux::for_pane(name, lp.to_string());

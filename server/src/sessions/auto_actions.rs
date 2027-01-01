@@ -840,6 +840,7 @@ pub async fn tick(
     // verifier they are holding. This tick already has the capture, so the
     // reconciliation is one pure classification and no extra I/O.
     super::login::observe(name, &capture);
+    super::login::tend_stale_menu(state, name);
 
     // last_capture writeback — ALWAYS (canonical preview source), except for a
     // `no_history` session: its screen never reaches the database, so its tile
@@ -1411,8 +1412,9 @@ pub async fn auto_heal(state: &AppState, name: &str, reason: &str) -> Heal {
     // `lifecycle::send_*` refuses writes while a login is in flight; this is the
     // other half — the restart. It comes before the runtime/support checks so a
     // frozen session reports the reason a human can act on ("finish the login")
-    // rather than an incidental one.
-    if super::login::is_frozen(name) {
+    // rather than an incidental one. The bare method menu is not in flight: there
+    // is no link, code or verifier yet for a restart to destroy.
+    if super::login::is_frozen(name) && !super::login::menu_only(name) {
         tracing::info!(name = %name, "auto-heal: skipped — a login is in flight");
         return Heal::Frozen;
     }
